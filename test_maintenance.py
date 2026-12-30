@@ -69,6 +69,8 @@ class Base(unittest.TestCase):
         stripped = hashlib.sha256(body.lstrip("\n").encode()).hexdigest()
         self.write("raw/articles/ok.md", f"---\nsource_url: x\nsha256: {good}\n---\n{body}")
         self.write("raw/articles/ok-stripped.md", f"---\nsource_url: x\nsha256: {stripped}\n---\n{body}")
+        split = hashlib.sha256(("\n" + body).encode()).hexdigest()
+        self.write("raw/articles/ok-split.md", f"---\nsource_url: x\nsha256: {split}\n---\n{body}")
         self.write("raw/articles/drift.md", f"---\nsha256: {good}\n---\nChanged.\n")
         self.write("raw/articles/odd.md", "---\nsha256: pending\n---\nx\n")
 
@@ -200,7 +202,7 @@ class WikiChecks(Base):
 
     def test_raw_hashes_accept_both_body_forms(self):
         raw = self.wiki_report()["raw"]
-        self.assertEqual(raw["checked"], 3)
+        self.assertEqual(raw["checked"], 4)
         self.assertEqual([x["file"] for x in raw["drift"]["items"]], [os.path.join("raw", "articles", "drift.md")])
         self.assertEqual(raw["unparsable"]["count"], 1)
 

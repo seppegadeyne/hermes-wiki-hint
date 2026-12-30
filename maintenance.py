@@ -307,10 +307,12 @@ def _audit_raw(wiki):
                 continue
             checked += 1
             body = data[end + 5:]
-            # Two body forms are in use: exactly as stored, and without the blank line(s) that usually
-            # follow the frontmatter. Either one matching means the file is unchanged.
+            # Three body forms are in use: exactly as stored, without the blank line(s) that usually follow
+            # the frontmatter, and with the newline that ends the '---' line (a writer that split on
+            # '---'). Any one matching means the file is unchanged.
             actual = hashlib.sha256(body).hexdigest()
-            if recorded not in (actual, hashlib.sha256(body.lstrip(b"\r\n")).hexdigest()):
+            if recorded not in (actual, hashlib.sha256(body.lstrip(b"\r\n")).hexdigest(),
+                                hashlib.sha256(b"\n" + body).hexdigest()):
                 drift.append({"file": rel, "recorded": recorded[:12], "actual": actual[:12]})
     return {"checked": checked, "drift": _check(drift), "unparsable": _check(unparsable)}
 

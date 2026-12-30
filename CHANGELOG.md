@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.11.1 (2026-12-30)
+
+- Audit: a raw/ hash that includes the newline after the closing `---` is no longer reported as drift; the
+  file itself is unchanged.
+
 ## 1.11.0 (2026-12-30)
 
 - Fix: the plugin was silent for every named profile in a multiplexed gateway (the Hermes default),

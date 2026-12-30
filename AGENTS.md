@@ -162,8 +162,8 @@ Rules:
 - `maintenance.py` is stdlib-only and read-only. Memory size is counted like
   Hermes (`tools/memory_tool_store.py`: entries split on `\n§\n`, stripped,
   re-joined); limits come from each home's `config.yaml` `memory:` block.
-- raw/ hashes: the body after the closing `---` line, accepted as stored or
-  without its leading blank lines (both forms exist in real vaults).
+- raw/ hashes: the body after the closing `---` line, accepted as stored,
+  without its leading blank lines, or with the newline that ends the `---` line (all exist in real vaults).
 - Code spans and fences are ignored for wikilinks (schema examples are not links).
 - Settings are env vars (`WIKI_HINT_INDEX_LINE_MAX`, `WIKI_HINT_PAGE_MAX_LINES`,
   `WIKI_HINT_LOG_MAX_ENTRIES`, `WIKI_HINT_LOG_ROTATION`, `WIKI_HINT_ARCHIVE_GLOB`,
