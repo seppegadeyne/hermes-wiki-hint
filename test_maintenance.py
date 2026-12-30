@@ -6,10 +6,13 @@ import importlib.util
 import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The test interpreter may be able to import a real Hermes: keep its .env and home out of the tests.
+sys.modules["hermes_cli"] = sys.modules["hermes_constants"] = None
 ENV_KEYS = ("WIKI_PATH", "WIKI_HINT_INDEX_LINE_MAX", "WIKI_HINT_PAGE_MAX_LINES", "WIKI_HINT_LOG_MAX_ENTRIES",
             "WIKI_HINT_LOG_ROTATION", "WIKI_HINT_ARCHIVE_GLOB", "WIKI_HINT_MAINT_HOMES", "HERMES_HOME")
 

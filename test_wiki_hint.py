@@ -15,9 +15,13 @@ import shutil
 import sys
 import tempfile
 import threading
+import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The test interpreter may be able to import a real Hermes: keep its .env and home out of the tests.
+sys.modules["hermes_cli"] = sys.modules["hermes_constants"] = None
 
 INDEX = """# Wiki Index
 
@@ -70,7 +74,7 @@ class Base(unittest.TestCase):
         self.m.WIKI_FALLBACK = os.path.join(self.tmp, "missing-fallback")
         self._saved = {k: os.environ.pop(k, None) for k in
                        ("WIKI_PATH", "WIKI_HINT_LANG", "WIKI_HINT_NUDGE_THRESHOLD", "WIKI_HINT_SKIP_SOURCES",
-                        "WIKI_HINT_EXTRA_STOPWORDS", "HERMES_SESSION_SOURCE")}
+                        "WIKI_HINT_EXTRA_STOPWORDS", "WIKI_HINT_EXCLUDE", "HERMES_SESSION_SOURCE")}
         os.environ["WIKI_PATH"] = self.wiki
 
     def tearDown(self):
@@ -229,6 +233,44 @@ class Cron(Base):
         self.assertEqual(self.call("Run issue 12", first=True, sid="o2", platform="cli").count("[wiki-hint]"), 2)
 
 
+class UntrustedPages(Base):
+    def test_excluded_folder_is_never_suggested(self):
+        with open(os.path.join(self.wiki, "index.md"), "a", encoding="utf-8") as f:
+            f.write("- [[queries/dream/turbine-gearbox-lesson]] - Turbine gearbox lesson.\n"
+                    "- [[notes/turbine-gearbox-manual]] - Turbine gearbox manual.\n")
+        self.assertEqual(self.matches("turbine gearbox"), ["notes/turbine-gearbox-manual"])
+        os.environ["WIKI_HINT_EXCLUDE"] = "notes"  # replaces the default; takes effect without a new index
+        self.assertEqual(self.matches("turbine gearbox"), ["queries/dream/turbine-gearbox-lesson"])
+
+
+class ProfileScope(Base):
+    """A multiplexed gateway keeps profile settings in a scope, never in os.environ."""
+
+    def hermes(self, reader):
+        config = types.ModuleType("hermes_cli.config")
+        config.get_env_value = reader
+        return mock.patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"),
+                                             "hermes_cli.config": config})
+
+    def test_settings_come_from_the_bound_profile(self):
+        wiki = os.environ.pop("WIKI_PATH")
+        values = {"WIKI_PATH": wiki, "WIKI_HINT_LANG": "nl", "WIKI_HINT_SKIP_SOURCES": "subagent,tool"}
+        with self.hermes(values.get):
+            out = self.m._pre_llm_call("Run issue 12", is_first_turn=True, session_id="scope1", platform="cron")
+            note = self.m._transform_tool_result("terminal", {"command": "gh issue close 1"}, "ok", "scope1")
+        self.assertIn(wiki, out["context"])
+        self.assertIn("kennisbank", out["context"])
+        self.assertIn(wiki, note)
+
+    def test_no_bound_profile_never_uses_the_process_environment(self):
+        def unscoped(name):
+            raise RuntimeError(f"no profile scope for {name}")
+        self.assertTrue(os.environ["WIKI_PATH"])
+        self.m.WIKI_FALLBACK = os.path.join(self.tmp, "none")
+        with self.hermes(unscoped):
+            self.assertIsNone(self.m._pre_llm_call("pool pump", is_first_turn=True, session_id="scope2"))
+
+
 class IssueNote(Base):
     def gh(self, command, sid="s1", tool="terminal", key="command", **kw):
         return self.m._transform_tool_result(tool_name=tool, args={key: command}, result='{"output": "ok"}',
@@ -241,6 +283,10 @@ class IssueNote(Base):
         self.assertIn(self.wiki, out)
         self.assertIn("[wiki-hint]", self.gh("ghw pr comment 4 -b done", sid="s2"))
         self.assertIn("[wiki-hint]", self.gh("terminal('gh  issue close 9')", sid="s3", tool="execute_code", key="code"))
+
+    def test_the_merge_counts_and_opening_a_pr_does_not(self):
+        self.assertIsNone(self.gh("gh pr create --fill", sid="p"))
+        self.assertIn("[wiki-hint]", self.gh("gh pr merge 5 --squash", sid="p"))
 
     def test_reads_and_other_commands_are_unchanged(self):
         for cmd in ("gh issue list", "gh issue view 3", "ls", "echo gh issue"):

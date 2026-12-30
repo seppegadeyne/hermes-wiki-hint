@@ -1,6 +1,6 @@
 """wiki-hint - Hermes plugin.
 
-Three hooks (transform_tool_result: after a `gh issue/pr create|comment|close`, a one-line note
+Three hooks (transform_tool_result: after a `gh issue create|comment|close` or `gh pr merge|comment|close`, a one-line note
 to record a durable finding in the wiki with a link to the issue; capped per session) plus:
 - pre_llm_call: injects a short wiki reminder plus the most relevant wiki pages
   (keyword overlap with the user message), and a one-off "save this" nudge
@@ -21,6 +21,11 @@ variables (e.g. in ~/.hermes/.env), never by editing this file:
                               (default: "subagent,tool,oneshot")
 - WIKI_HINT_EXTRA_STOPWORDS   comma-separated words never used for matching
                               (default: empty; e.g. an own company name)
+- WIKI_HINT_EXCLUDE           comma-separated wiki folders whose pages are never
+                              suggested (default: "queries/dream")
+
+They are read through hint_settings.py: in a gateway that serves several
+profiles a profile's .env is not in os.environ.
 
 Quiet where a hint cannot help: delegated subagents (platform "subagent"),
 scripted runs started with `hermes chat --source tool` and finite one-shot runs
@@ -48,6 +53,11 @@ import os
 import re
 import threading
 
+try:
+    from . import hint_settings as settings
+except ImportError:  # loaded by path (tests, probes) instead of as a plugin package
+    import hint_settings as settings
+
 WIKI_FALLBACK = os.path.expanduser("~/wiki")
 # Research tools and their weight towards the save nudge. One browser step is usually one of
 # many clicks while testing a page (QA, not research), so it counts for a quarter.
@@ -67,12 +77,16 @@ MAX_TRACKED_SESSIONS = 256   # per-session state is bounded (oldest dropped)
 MAX_ISSUE_NOTES_PER_SESSION = 2
 # A GitHub write (gh or a gh wrapper such as ghw) in a terminal command or an execute_code script.
 # Crons and issue loops file their findings here. Other tools (write_file, delegate_task) may only
-# mention such a command. shortcut: edit/reopen/merge/review and `gh api` are not matched; add them
-# when runs file findings that way.
-GH_WRITE_RE = re.compile(r"\bghw?\s+(?:issue|pr)\s+(?:create|comment|close)\b")
+# mention such a command. `pr create` is left out: the work is not verified yet, it rarely led to a wiki
+# write and it used up the cap before the merge. shortcut: edit/reopen/review and `gh api` are not
+# matched; add them when runs file findings that way.
+GH_WRITE_RE = re.compile(r"\bghw?\s+(?:issue\s+(?:create|comment|close)|pr\s+(?:merge|comment|close))\b")
 GH_WRITE_TOOLS = {"terminal": "command", "execute_code": "code"}
 DEFAULT_LANG = "en"
 DEFAULT_SKIP_SOURCES = "subagent,tool,oneshot"
+# Folders whose pages are never suggested: written by an unattended plugin from log evidence, so their
+# text is untrusted (hermes-dream writes to this one).
+DEFAULT_EXCLUDE = "queries/dream"
 # Messages the harness writes itself start with one of these tags. Matching their wording
 # against the index only produces noise; a real user message never starts this way.
 # Case-sensitive on purpose: "[System note: ...]" may precede a real user message and is
@@ -183,7 +197,7 @@ MESSAGES = {
 
 
 def _lang():
-    lang = os.environ.get("WIKI_HINT_LANG", "").strip().strip("\"'").strip().lower()
+    lang = settings.env("WIKI_HINT_LANG").lower()
     return lang if lang in MESSAGES else DEFAULT_LANG
 
 
@@ -192,7 +206,7 @@ def _msg(key, **kw):
 
 
 def _skip_sources():
-    raw = os.environ.get("WIKI_HINT_SKIP_SOURCES")
+    raw = settings.raw("WIKI_HINT_SKIP_SOURCES")  # set but empty = skip nothing
     if raw is None:
         raw = DEFAULT_SKIP_SOURCES
     return {s.strip().lower() for s in raw.strip().strip("\"'").split(",") if s.strip()}
@@ -239,8 +253,13 @@ def _extra_stopwords():
     """Per-install stopwords (WIKI_HINT_EXTRA_STOPWORDS, comma-separated): words that are in
     nearly every question on this install (an own company name) but in only a few page slugs,
     so the document-frequency rule does not see them as generic."""
-    raw = os.environ.get("WIKI_HINT_EXTRA_STOPWORDS", "").strip().strip("\"'")
+    raw = settings.env("WIKI_HINT_EXTRA_STOPWORDS")
     return {w.strip().lower() for w in raw.split(",") if w.strip()}
+
+
+def _excluded_folders():
+    raw = settings.env("WIKI_HINT_EXCLUDE", DEFAULT_EXCLUDE)
+    return tuple(p.strip().strip("/") + "/" for p in raw.split(",") if p.strip().strip("/"))
 
 
 def _nudges_in_history(history):
@@ -261,9 +280,8 @@ def _nudges_in_history(history):
 
 def _nudge_threshold():
     """Read per call so a changed env takes effect without code edits."""
-    raw = os.environ.get("WIKI_HINT_NUDGE_THRESHOLD", "").strip().strip("\"'").strip()
     try:
-        n = int(raw)
+        n = int(settings.env("WIKI_HINT_NUDGE_THRESHOLD"))
     except ValueError:
         return DEFAULT_NUDGE_THRESHOLD
     return n if n >= 1 else DEFAULT_NUDGE_THRESHOLD
@@ -295,15 +313,13 @@ STOPWORDS = {
 NUDGE_MARKERS = tuple(m["nudge"].split("{")[0].strip() for m in MESSAGES.values())
 
 _lock = threading.Lock()
-_index_cache = {"path": None, "mtime": None, "entries": []}
+_index_cache = {"key": None, "entries": []}
 _session_state = {}  # session_id -> {"count", "nudges", "pending", "shown", "issue_notes"}
 _quiet_sessions = {}  # session ids of skipped sources (subagents, tool runs), bounded
 
 
 def _wiki_path():
-    # expand ~ and strip literal quotes around a path with spaces
-    p = os.environ.get("WIKI_PATH", "").strip().strip("\"'").strip()
-    p = os.path.expanduser(p) if p else ""
+    p = os.path.expanduser(settings.env("WIKI_PATH"))
     if p and os.path.isdir(p):
         return p
     if os.path.isdir(WIKI_FALLBACK):
@@ -378,12 +394,13 @@ def _overlap(a, b):
 def _index_entries(wiki):
     """Parse index.md into (title, tokens, line) tuples; cached on mtime."""
     idx = os.path.join(wiki, "index.md")
+    excluded = _excluded_folders()
     try:
-        mtime = os.path.getmtime(idx)
+        key = (idx, os.path.getmtime(idx), excluded)
     except OSError:
         return []
     with _lock:
-        if _index_cache["path"] == idx and _index_cache["mtime"] == mtime:
+        if _index_cache["key"] == key:
             return _index_cache["entries"]
         try:
             # errors="replace": one broken byte must not break the whole hint
@@ -397,12 +414,13 @@ def _index_entries(wiki):
             if not m:
                 continue
             slug = m.group(1).strip()
+            if slug.startswith(excluded):
+                continue
             title = slug.rsplit("/", 1)[-1].replace("-", " ")
             # index summaries can be very long; the injection stays short
             short = line.strip()[:MAX_LINE_CHARS]
             entries.append((title, _tokenize(slug), _tokenize(line), short))
-        _index_cache["path"] = idx
-        _index_cache["mtime"] = mtime
+        _index_cache["key"] = key
         _index_cache["entries"] = entries
         return entries
 

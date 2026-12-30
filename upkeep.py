@@ -13,6 +13,12 @@ import re
 import shlex
 import sys
 
+try:
+    from . import hint_settings as settings, maintenance
+except ImportError:  # loaded by path
+    import hint_settings as settings
+    import maintenance
+
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 REPORT_SCRIPT = "wiki_upkeep_report.sh"
 MONITOR_SCRIPT = "wiki_upkeep_monitor.sh"
@@ -49,11 +55,11 @@ ARCHIVE_NOTE = {"en": "\n- Pages matching {glob} are archives by design.",
 
 
 def _env(name):
-    return os.environ.get(name, "").strip().strip("\"'").strip()
+    return settings.env(name)
 
 
 def _home():
-    return os.path.abspath(os.path.expanduser(_env("HERMES_HOME") or "~/.hermes"))
+    return os.path.abspath(settings.hermes_home())
 
 
 def _is_profile(home):
@@ -104,18 +110,7 @@ def plan(args):
     if scope == "self":
         homes = [home]
     else:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("wiki_hint_maint_install",
-                                                      os.path.join(PLUGIN_DIR, "maintenance.py"))
-        assert spec is not None and spec.loader is not None
-        m = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(m)
-        saved = os.environ.pop("WIKI_HINT_MAINT_HOMES", None)
-        try:
-            homes = m.hermes_homes()
-        finally:
-            if saved is not None:
-                os.environ["WIKI_HINT_MAINT_HOMES"] = saved
+        homes = maintenance.hermes_homes(configured=False)
     archive_glob = args.archive_glob if args.archive_glob is not None else _env("WIKI_HINT_ARCHIVE_GLOB")
     lang = _lang()
     backups = os.path.join(home, "backups", "wiki-upkeep")

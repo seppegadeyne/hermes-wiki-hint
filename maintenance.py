@@ -29,6 +29,11 @@ import os
 import re
 import sys
 
+try:
+    from . import hint_settings as settings
+except ImportError:  # run as a script or loaded by path
+    import hint_settings as settings
+
 CONTENT_DIRS = ("entities", "concepts", "comparisons", "queries")
 REQUIRED_FRONTMATTER = ("title", "created", "updated", "type", "tags")
 SKIP_DIRS = {"_archive", "raw", "node_modules"}  # raw/ is checked separately (hashes only)
@@ -57,9 +62,8 @@ PATH_RE = re.compile(r"(?<![\w/:.@])((?:~|\$HOME)/[^\s,;:)'\"`<>*{}\[\]$]+)")
 
 
 def _int_env(name):
-    raw = os.environ.get(name, "").strip().strip("\"'")
     try:
-        value = int(raw)
+        value = int(settings.env(name))
     except ValueError:
         return DEFAULTS[name]
     return value if value > 0 else DEFAULTS[name]
@@ -100,8 +104,7 @@ def _tags(value):
 
 
 def _archive_globs():
-    raw = os.environ.get("WIKI_HINT_ARCHIVE_GLOB", "").strip().strip("\"'")
-    return [g.strip() for g in raw.split(",") if g.strip()]
+    return [g.strip() for g in settings.env("WIKI_HINT_ARCHIVE_GLOB").split(",") if g.strip()]
 
 
 def _is_archive(page, globs):
@@ -234,7 +237,7 @@ def audit_wiki(wiki, today=None):
 def _audit_log(text, today):
     dates = LOG_HEAD_RE.findall(text)
     max_entries = _int_env("WIKI_HINT_LOG_MAX_ENTRIES")
-    monthly = os.environ.get("WIKI_HINT_LOG_ROTATION", "").strip().strip("\"'").lower() == "monthly"
+    monthly = settings.env("WIKI_HINT_LOG_ROTATION").lower() == "monthly"
     oldest = min(dates) if dates else None
     reason = None
     if len(dates) > max_entries:
@@ -289,12 +292,13 @@ def _audit_raw(wiki):
 
 
 def active_home():
-    return os.path.expanduser(os.environ.get("HERMES_HOME", "").strip() or "~/.hermes")
+    return settings.hermes_home()
 
 
-def hermes_homes():
-    """The active Hermes home and its profiles (a profile home resolves to its parent's set)."""
-    raw = os.environ.get("WIKI_HINT_MAINT_HOMES", "").strip().strip("\"'")
+def hermes_homes(configured=True):
+    """The active Hermes home and its profiles (a profile home resolves to its parent's set).
+    ``configured=False`` ignores WIKI_HINT_MAINT_HOMES (upkeep install works the list out itself)."""
+    raw = settings.env("WIKI_HINT_MAINT_HOMES") if configured else ""
     if raw:
         return [os.path.expanduser(p.strip()) for p in raw.split(",") if p.strip()]
     home = active_home()
@@ -466,8 +470,7 @@ def render_text(report, entry_text=True):
 
 
 def wiki_path():
-    p = os.environ.get("WIKI_PATH", "").strip().strip("\"'").strip()
-    p = os.path.expanduser(p) if p else os.path.expanduser("~/wiki")
+    p = os.path.expanduser(settings.env("WIKI_PATH", "~/wiki"))
     return p if os.path.isdir(p) else None
 
 
