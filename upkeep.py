@@ -38,9 +38,9 @@ Follow {plugin}/MAINTENANCE.md step by step (read it fully first). The audit rep
 
 Rules:
 - Headless: ask no questions. Decide within the limits of MAINTENANCE.md; report doubtful cases instead of changing them.
-- The operator authorizes this run to edit memories/MEMORY.md and memories/USER.md of every Hermes home in the report, only through python3 {plugin}/memory_edit.py (show/apply/restore). Touch nothing else in other profiles.
+- The operator authorizes this run to edit memories/MEMORY.md and memories/USER.md of every Hermes home in the report, only through python3 {plugin}/memory_edit.py (show/apply/restore), and to handle their approval queue through python3 {plugin}/memory_queue.py. Touch nothing else in other profiles.
 - Back up the vault to {backups} before the first change.
-- Follow the llm-wiki skill and the vault's SCHEMA.md for index, log and frontmatter conventions.{archive}
+- Follow the llm-wiki skill and the vault's SCHEMA.md for index, log and frontmatter conventions.{archive}{ask}
 - Final report, short: what changed (before/after characters per memory file), what was left and why.
 """,
     "nl": """Wekelijks onderhoud van de llm-wiki op {wiki} en van de Hermes-memorybestanden uit het auditrapport.
@@ -49,14 +49,21 @@ Volg {plugin}/MAINTENANCE.md stap voor stap (lees het eerst volledig). Het audit
 
 Afspraken:
 - Headless: stel geen vragen. Beslis binnen de grenzen van MAINTENANCE.md; meld twijfelgevallen in het verslag in plaats van ze te wijzigen.
-- De operator geeft deze run toestemming om memories/MEMORY.md en memories/USER.md van elke Hermes-home in het rapport aan te passen, uitsluitend via python3 {plugin}/memory_edit.py (show/apply/restore). Niets anders in andere profielen aanraken.
+- De operator geeft deze run toestemming om memories/MEMORY.md en memories/USER.md van elke Hermes-home in het rapport aan te passen, uitsluitend via python3 {plugin}/memory_edit.py (show/apply/restore), en om hun goedkeuringswachtrij af te handelen via python3 {plugin}/memory_queue.py. Niets anders in andere profielen aanraken.
 - Vault-backup naar {backups} vóór de eerste wijziging.
-- Volg de llm-wiki skill en SCHEMA.md van de vault voor index-, log- en frontmatterconventies.{archive}
+- Volg de llm-wiki skill en SCHEMA.md van de vault voor index-, log- en frontmatterconventies.{archive}{ask}
 - Verslag in het Nederlands, kort: wat veranderd is (voor/na-tekens per memorybestand), wat bleef staan en waarom.
 """,
 }
 ARCHIVE_NOTE = {"en": "\n- Pages matching {glob} are archives by design.",
                 "nl": "\n- Pagina's die op {glob} passen zijn archief by design."}
+
+
+ASK_NOTE = {
+    "en": "\n- Questions for the operator (MAINTENANCE.md, \"Questions\"): also send them, and nothing else, in one short "
+          "message with `hermes send --to {target} --file <file>`. No questions: send nothing.",
+    "nl": "\n- Vragen voor de operator (MAINTENANCE.md, \"Questions\"): stuur die ook, en verder niets, in één kort bericht "
+          "met `hermes send --to {target} --file <bestand>`, in het Nederlands. Geen vragen: stuur niets."}
 
 
 def _env(name):
@@ -116,11 +123,15 @@ def plan(args):
         homes = [home]
     else:
         homes = maintenance.hermes_homes(configured=False)
+    ask_to = args.ask_to or _env("WIKI_HINT_ASK_TO")
+    if ask_to and not re.fullmatch(r"[A-Za-z0-9_+:#@.,/-]+", ask_to):
+        raise SystemExit(f"invalid --ask-to target: {ask_to!r}")
     archive_glob = args.archive_glob if args.archive_glob is not None else _env("WIKI_HINT_ARCHIVE_GLOB")
     lang = _lang()
     backups = os.path.join(home, "backups", "wiki-upkeep")
     prompt = PROMPTS[lang].format(wiki=wiki, plugin=PLUGIN_DIR, backups=backups,
-                                  archive=ARCHIVE_NOTE[lang].format(glob=archive_glob) if archive_glob else "")
+                                  archive=ARCHIVE_NOTE[lang].format(glob=archive_glob) if archive_glob else "",
+                                  ask=ASK_NOTE[lang].format(target=ask_to) if ask_to else "")
     return {
         "home": home, "wiki": wiki, "homes": homes, "schedule": args.schedule or DEFAULT_SCHEDULE,
         "scripts": {REPORT_SCRIPT: wrapper("", wiki, homes, archive_glob),
@@ -241,6 +252,7 @@ def setup_parser(parser):
                           "(default: all from the root profile, self from a named profile)")
     ins.add_argument("--archive-glob", help="pages that are archives by design, e.g. '*-statuslog-*'")
     ins.add_argument("--deliver", help="cron delivery target (default: local)")
+    ins.add_argument("--ask-to", help="also send the run's questions there, e.g. telegram (default: WIKI_HINT_ASK_TO)")
     ins.add_argument("--paused", action="store_true", help="create (or set) the job paused")
     ins.add_argument("--dry-run", action="store_true", help="print what would be written, change nothing")
     upsub.add_parser("status", help="show the upkeep job of this profile")

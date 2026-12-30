@@ -302,21 +302,17 @@ class MemoryChecks(Base):
         self.assertEqual(mem["near_duplicates"], [])  # entry 2 is waiting too
         self.assertEqual(mem["queued_entries"], [2, 3])
 
-    def test_pending_attention_thresholds(self):
-        os.environ["HERMES_HOME"] = self.home
-        today = datetime.date(2026, 10, 21)
-        self.assertFalse(any("pending" in x for x in self.m.audit(None, [self.home], today=today)["attention"]))
-        old = datetime.datetime(2026, 9, 1, 12, 0).timestamp()  # 50 days old at the fixture's today
-        self.queue("old.json", {"created_at": old, "payload": {"target": "memory", "action": "add"}})
-        lines = [x for x in self.m.audit(None, [self.home], today=today)["attention"] if "pending" in x]
-        self.assertEqual(lines, ["memory.default.pending: approval queue needs review"])
-        # age alone is enough; with the old record gone, only the count threshold can fire
-        os.remove(os.path.join(self.home, "pending", "memory", "old.json"))
-        self.assertFalse(any("pending" in x for x in self.m.audit(None, [self.home], today=today)["attention"]))
-        for i in range(self.m.PENDING_MAX):
-            self.queue(f"n{i}.json", {"payload": {"target": "user", "action": "add", "content": "x"}})
-        lines = [x for x in self.m.audit(None, [self.home], today=today)["attention"] if "pending" in x]
-        self.assertEqual(lines, ["memory.default.pending: approval queue needs review"])  # one line, no numbers
+    def test_new_proposals_change_the_attention_list(self):
+        def lines():
+            return [x for x in self.m.audit(None, [self.home])["attention"] if "pending" in x]
+        self.assertEqual(lines(), [])
+        for n in (1, 2):
+            self.queue(f"0000000{n}.json", {"id": f"0000000{n}", "payload": {"target": "user", "action": "add", "content": "x"}})
+            if n == 1:
+                first = lines()
+                self.assertEqual(lines(), first)
+        self.assertEqual(len(first), 1)
+        self.assertNotEqual(lines(), first)
 
     def test_render_text_shows_queue_without_entry_text(self):
         self.queue("a.json", {"payload": {"target": "memory", "action": "add",
@@ -621,7 +617,7 @@ class UpkeepInstall(Base):
 
     def args(self, **kw):
         import argparse
-        base = dict(schedule=None, wiki=None, homes=None, archive_glob=None, deliver=None, paused=False,
+        base = dict(schedule=None, wiki=None, homes=None, archive_glob=None, deliver=None, ask_to=None, paused=False,
                     dry_run=False, keep_scripts=False)
         base.update(kw)
         return argparse.Namespace(**base)
@@ -638,6 +634,12 @@ class UpkeepInstall(Base):
         self.assertEqual(p["job"]["workdir"], self.wiki)
         self.assertIn("MAINTENANCE.md", p["job"]["prompt"])
         self.assertIn("memory_edit.py", p["job"]["prompt"])
+
+    def test_questions_go_to_the_operator_only_when_asked_for(self):
+        self.assertNotIn("hermes send", self.u.plan(self.args())["job"]["prompt"])
+        self.assertIn("hermes send --to telegram:12 ", self.u.plan(self.args(ask_to="telegram:12"))["job"]["prompt"])
+        with self.assertRaises(SystemExit):
+            self.u.plan(self.args(ask_to="telegram; rm x"))
 
     def test_a_named_profile_defaults_to_its_own_memory_files(self):
         os.environ["HERMES_HOME"] = os.path.join(self.home, "profiles", "p1")

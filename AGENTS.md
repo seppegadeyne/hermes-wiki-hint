@@ -175,7 +175,8 @@ Rules:
 
 - `report.py` = the cron report step (lock, audit, questions) and its `--check` monitor. `maintenance.py`
   stays read-only; the state of the loss guard lives in `$HERMES_HOME/plugin-data/wiki-hint/`.
-- Attention lines feed change detection: never put a live number in them.
+- Attention lines feed change detection: no live number that moves by itself, but work that returns with
+  the same wording (queue, losses, drops) needs a set id, or the monitor sees "unchanged" and skips the run.
 - The lease and the new baseline are handled by `on_session_end` of the upkeep job (`upkeep.finish_run`).
 
 ## Tried and rejected (measure before trying again)

@@ -44,8 +44,6 @@ LIST_LIMIT = 25                # items listed per check; the count is always com
 LONG_ENTRY_CHARS = 400         # a memory entry this long is a candidate to move into the wiki
 MEMORY_FULL_PCT = 90           # at or above this share of the limit a memory file needs attention
 DUPLICATE_JACCARD = 0.5        # word overlap at which two memory entries count as near-duplicates
-PENDING_MAX = 20               # an approval queue this large needs review
-PENDING_DAYS = 30              # ... or this old
 ENTRY_DELIMITER = "\n§\n"      # Hermes' memory entry separator (tools/memory_tool_store.py)
 MEMORY_DEFAULT_LIMITS = {"MEMORY.md": ("memory_char_limit", 2200), "USER.md": ("user_char_limit", 1375)}
 
@@ -393,6 +391,10 @@ def _missing_paths(entry):
     return list(dict.fromkeys(out))
 
 
+def _set_id(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:8]
+
+
 def _pending_queue(home, today):
     """Stats and queued operations for <home>/pending/memory. A record is readable when it is a JSON
     object with a payload object; anything else (bad JSON, wrong types) is skipped, never fatal."""
@@ -465,8 +467,9 @@ def _queued_entries(entries, ops):
 
 def audit_memory(homes=None, today=None):
     try:  # here, not at the top: memory_watch imports this module
-        from . import memory_watch
+        from . import memory_queue, memory_watch
     except ImportError:
+        import memory_queue
         import memory_watch
     today = today or datetime.date.today()
     out = []
@@ -499,8 +502,8 @@ def audit_memory(homes=None, today=None):
             })
         soul = _read(os.path.join(home, "SOUL.md"))
         out.append({"home": label, "files": files, "soul_chars": len(soul) if soul is not None else None,
-                    "pending": pending, "lost": memory_watch.losses(home),
-                    "drops": len(memory_watch.pending_drops(home)),
+                    "pending": dict(pending, set=memory_queue.fingerprint(home)), "lost": memory_watch.losses(home),
+                    "drops": [memory_watch._fp(d["text"]) for d in memory_watch.pending_drops(home)],
                     "questions": memory_watch.open_questions(home)})
     return out
 
@@ -536,13 +539,14 @@ def audit(wiki=None, homes=None, today=None):
                                     if f["near_duplicates"] else "")
                                  + (f", missing home paths in {len(f['missing_paths'])} entries"
                                     if f["missing_paths"] else ""))
-        pending = home.get("pending") or {}
-        if pending.get("count", 0) >= PENDING_MAX or (pending.get("oldest_days") or 0) >= PENDING_DAYS:
-            attention.append(f"memory.{home['home']}.pending: approval queue needs review")
+        # The short set id changes when something new comes in, so the change monitor starts a run for it.
+        if home["pending"]["set"]:
+            attention.append(f"memory.{home['home']}.pending: proposals to handle (set {home['pending']['set']})")
         for name in dict.fromkeys(loss["file"] for loss in home["lost"]):
-            attention.append(f"memory.{home['home']}.{name}: entries disappeared since the last upkeep")
+            lost = [loss["lost"] for loss in home["lost"] if loss["file"] == name]
+            attention.append(f"memory.{home['home']}.{name}: entries disappeared since the last upkeep (set {_set_id(lost)})")
         if home["drops"]:
-            attention.append(f"memory.{home['home']}: entries answered \"drop\" wait for removal")
+            attention.append(f"memory.{home['home']}: entries answered \"drop\" wait for removal (set {_set_id(home['drops'])})")
     report["attention"] = attention
     return report
 

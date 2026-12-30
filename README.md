@@ -86,6 +86,10 @@ up until new memories are refused. Two read-only pieces help:
   report names entries that disappeared without a recorded change, and asks about a few old ones:
   "still true?". Answer with `/wiki-audit keep <n>` or `/wiki-audit drop <n>`; nothing is removed
   without an answer, and the next upkeep run does the removing.
+- `memory_queue.py`: Hermes stages every edit or removal its background review proposes for your
+  approval. The upkeep run goes through that queue: it applies what loses nothing, saves facts from
+  proposals that can no longer be applied, and asks you about the rest (at most 3 questions a week;
+  no answer in 30 days = memory stays as it is). Closed proposals are archived, not deleted.
 - `wiki_lock.py`: a lease file so two unattended writers never work in the vault at the same time
   (`hermes wiki-hint lock acquire|release|status`; the protocol is in the module's docstring).
 
@@ -120,6 +124,7 @@ picks up new settings. The wrappers call `report.py` of the installed plugin, so
 | `--homes all\|self` | `all` from the root profile (memory files of every profile), `self` from a named profile |
 | `--archive-glob '<glob>'` | `WIKI_HINT_ARCHIVE_GLOB`, e.g. `'*-statuslog-*'` |
 | `--deliver <target>` | `local` (e.g. `telegram` for the report) |
+| `--ask-to <target>` | `WIKI_HINT_ASK_TO`; where the run's questions go, e.g. `telegram` (nothing is sent without questions) |
 | `--paused`, `--dry-run` | create paused; print what would be written |
 
 `hermes wiki-hint upkeep status` shows the job and its last run; `hermes wiki-hint upkeep remove`

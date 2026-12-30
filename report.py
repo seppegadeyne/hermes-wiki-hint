@@ -13,9 +13,10 @@ import re
 import sys
 
 try:
-    from . import maintenance, memory_watch, wiki_lock
+    from . import maintenance, memory_queue, memory_watch, wiki_lock
 except ImportError:  # run as a script
     import maintenance
+    import memory_queue
     import memory_watch
     import wiki_lock
 
@@ -45,10 +46,16 @@ def report(wiki, homes):
     lease = wiki_lock.acquire(wiki, holder(homes), LEASE_SECONDS, wait=WAIT_SECONDS)
     if not lease["acquired"]:
         return _busy(lease)
-    questions = {home: q for home in homes if (q := memory_watch.ask(home))}
+    questions = {}
+    for home in homes:
+        memory_queue.expire(home)
+        # leave room for questions about the queue: they share one weekly maximum
+        if q := memory_watch.ask(home, limit=1 if memory_queue.fingerprint(home) else memory_queue.MAX_QUESTIONS):
+            questions[home] = q
     data = maintenance.audit(wiki, homes)
     data["memory_questions"] = questions
     data["memory_drops"] = {home: d for home in homes if (d := memory_watch.pending_drops(home))}
+    data["homes"] = homes
     print(json.dumps(data, ensure_ascii=False, indent=1))
     return 0
 

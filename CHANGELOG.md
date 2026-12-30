@@ -10,7 +10,8 @@
   as data. (#7)
 - Audit: dated bullets in `log.md` count as entries, and a log over `WIKI_HINT_LOG_MAX_KB` (100) is due
   for rotation. (#10)
-- Audit: the memory approval queue is reported, and entries with a queued change are left alone. (#4)
+- The upkeep run handles the memory approval queue: apply what loses nothing, save facts from proposals
+  that can no longer be applied, ask about the rest (`upkeep install --ask-to <target>`). (#4, #11)
 - `hermes wiki-hint memory-edit`: versioned change-set contract with a journal and an entry-level
   revert. (#5)
 - `hermes wiki-hint lock`: lease on the vault for unattended writers; the upkeep job takes it. (#6)
