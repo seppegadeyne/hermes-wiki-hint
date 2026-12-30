@@ -10,13 +10,14 @@ sha256 drift and orphan pages.
 
 Memory checks, per Hermes home (the active one plus its profiles): MEMORY.md and USER.md size
 against the limits in that home's config.yaml (counted the way Hermes counts them), long entries,
-near-duplicate entries, and the size of SOUL.md.
+near-duplicate entries, the size of SOUL.md, and the size and age of the pending memory approval
+queue.
 
 Usage: python3 maintenance.py [--wiki PATH] [--json] [--home PATH ...]
 Configuration (env, same as the hooks): WIKI_PATH, plus optional WIKI_HINT_INDEX_LINE_MAX (220),
-WIKI_HINT_PAGE_MAX_LINES (200), WIKI_HINT_LOG_MAX_ENTRIES (500), WIKI_HINT_LOG_ROTATION
-("entries" or "monthly"), WIKI_HINT_ARCHIVE_GLOB (comma-separated globs of page paths that are
-archives by design, e.g. "*-statuslog-*": exempt from the index and page-size checks),
+WIKI_HINT_PAGE_MAX_LINES (200), WIKI_HINT_LOG_MAX_ENTRIES (500), WIKI_HINT_LOG_MAX_KB (100),
+WIKI_HINT_LOG_ROTATION ("entries" or "monthly"), WIKI_HINT_ARCHIVE_GLOB (comma-separated globs of page
+paths that are archives by design, e.g. "*-statuslog-*": exempt from the index and page-size checks),
 WIKI_HINT_MAINT_HOMES (comma-separated Hermes homes; default: the active home and its profiles).
 """
 
@@ -37,11 +38,14 @@ except ImportError:  # run as a script or loaded by path
 CONTENT_DIRS = ("entities", "concepts", "comparisons", "queries")
 REQUIRED_FRONTMATTER = ("title", "created", "updated", "type", "tags")
 SKIP_DIRS = {"_archive", "raw", "node_modules"}  # raw/ is checked separately (hashes only)
-DEFAULTS = {"WIKI_HINT_INDEX_LINE_MAX": 220, "WIKI_HINT_PAGE_MAX_LINES": 200, "WIKI_HINT_LOG_MAX_ENTRIES": 500}
+DEFAULTS = {"WIKI_HINT_INDEX_LINE_MAX": 220, "WIKI_HINT_PAGE_MAX_LINES": 200,
+            "WIKI_HINT_LOG_MAX_ENTRIES": 500, "WIKI_HINT_LOG_MAX_KB": 100}
 LIST_LIMIT = 25                # items listed per check; the count is always complete
 LONG_ENTRY_CHARS = 400         # a memory entry this long is a candidate to move into the wiki
 MEMORY_FULL_PCT = 90           # at or above this share of the limit a memory file needs attention
 DUPLICATE_JACCARD = 0.5        # word overlap at which two memory entries count as near-duplicates
+PENDING_MAX = 20               # an approval queue this large needs review
+PENDING_DAYS = 30              # ... or this old
 ENTRY_DELIMITER = "\n§\n"      # Hermes' memory entry separator (tools/memory_tool_store.py)
 MEMORY_DEFAULT_LIMITS = {"MEMORY.md": ("memory_char_limit", 2200), "USER.md": ("user_char_limit", 1375)}
 
@@ -49,6 +53,9 @@ WIKILINK_RE = re.compile(r"\[\[([^\]|#\n]+)")
 FENCE_RE = re.compile(r"```.*?```", re.S)
 INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 LOG_HEAD_RE = re.compile(r"^## \[(\d{4}-\d{2}-\d{2})\]", re.M)
+# Top-level dated bullet: "- 2026-12-30: text", "- 2026-12-30 | text", "- 2026-12-30 text",
+# "- [2026-12-30] text", also with "*" as the bullet. No leading whitespace allowed.
+LOG_BULLET_RE = re.compile(r"^[-*] \[?(\d{4}-\d{2}-\d{2})\]?(?=$|[\s:|])")
 INDEX_LINE_RE = re.compile(r"^\s*-\s*\[\[([^\]|#]+)")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 WORD_RE = re.compile(r"[a-z0-9][a-z0-9._/-]{2,}")
@@ -235,16 +242,38 @@ def audit_wiki(wiki, today=None):
 
 
 def _audit_log(text, today):
-    dates = LOG_HEAD_RE.findall(text)
+    dates = []
+    dated_section = False
+    for line in text.splitlines():
+        m = LOG_HEAD_RE.match(line)
+        if m:
+            dates.append(m.group(1))
+            dated_section = True
+        elif line.startswith("#"):
+            dated_section = False  # a heading that is not dated closes the section
+        elif not dated_section:
+            m = LOG_BULLET_RE.match(line)
+            if m:
+                try:
+                    datetime.date.fromisoformat(m.group(1))
+                except ValueError:
+                    continue  # bullets must carry a real date; headings keep their old behaviour
+                dates.append(m.group(1))
     max_entries = _int_env("WIKI_HINT_LOG_MAX_ENTRIES")
+    kb_max = _int_env("WIKI_HINT_LOG_MAX_KB")
     monthly = settings.env("WIKI_HINT_LOG_ROTATION").lower() == "monthly"
+    size = len(text.encode("utf-8"))
     oldest = min(dates) if dates else None
+    # Reasons carry no live numbers: the attention lines feed change detection and must stay stable.
     reason = None
     if len(dates) > max_entries:
-        reason = f"{len(dates)} entries > {max_entries}"
+        reason = f"over {max_entries} entries"
+    elif size > kb_max * 1024:
+        reason = f"over {kb_max} KB"
     elif monthly and oldest and oldest[:7] < today.strftime("%Y-%m"):
         reason = f"entries from {oldest[:7]} (monthly rotation)"
-    return {"entries": len(dates), "oldest": oldest, "newest": max(dates) if dates else None,
+    return {"entries": len(dates), "kb": round(size / 1024), "oldest": oldest,
+            "newest": max(dates) if dates else None,
             "rotation_due": reason is not None, "reason": reason}
 
 
@@ -364,18 +393,95 @@ def _missing_paths(entry):
     return list(dict.fromkeys(out))
 
 
-def audit_memory(homes=None):
+def _pending_queue(home, today):
+    """Stats and queued operations for <home>/pending/memory. A record is readable when it is a JSON
+    object with a payload object; anything else (bad JSON, wrong types) is skipped, never fatal."""
+    root = os.path.join(home, "pending", "memory")
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        names = []
+    stats = {"count": 0, "oldest_days": None, "adds": 0, "removes": 0}
+    by_target = {"MEMORY.md": [], "USER.md": []}
+    for name in names:
+        path = os.path.join(root, name)
+        text = _read(path)
+        if text is None:
+            continue
+        try:
+            record = json.loads(text)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+            continue
+        payload = record["payload"]
+        stats["count"] += 1
+        created = record.get("created_at")
+        if isinstance(created, bool) or not isinstance(created, (int, float)):
+            try:
+                created = os.path.getmtime(path)
+            except OSError:
+                created = None
+        if created is not None:
+            try:
+                age = (today - datetime.date.fromtimestamp(created)).days
+            except (OverflowError, OSError, ValueError):
+                age = None
+            if age is not None and (stats["oldest_days"] is None or age > stats["oldest_days"]):
+                stats["oldest_days"] = age
+        if payload.get("action") == "batch":
+            operations = payload.get("operations")
+            operations = [op for op in operations if isinstance(op, dict)] if isinstance(operations, list) else []
+        else:
+            operations = [payload]
+        for op in operations:
+            if op.get("action") == "add":
+                stats["adds"] += 1
+            elif op.get("action") == "remove":
+                stats["removes"] += 1
+        target = payload.get("target")
+        if target in ("memory", "user"):
+            by_target["MEMORY.md" if target == "memory" else "USER.md"].extend(operations)
+    return stats, by_target
+
+
+def _queued_entries(entries, ops):
+    """Entry numbers (1-based) that queued remove/replace/patch operations would hit: matched_entry
+    is the full entry, old_text a fragment of exactly one entry."""
+    queued = set()
+    for op in ops:
+        if op.get("action") not in ("remove", "replace", "patch"):
+            continue
+        matched = op.get("matched_entry")
+        hits = {i + 1 for i, e in enumerate(entries) if isinstance(matched, str) and matched and e == matched}
+        if not hits:
+            old = op.get("old_text")
+            if isinstance(old, str) and old:
+                found = {i + 1 for i, e in enumerate(entries) if old in e}
+                hits = found if len(found) == 1 else set()
+        queued |= hits
+    return sorted(queued)
+
+
+def audit_memory(homes=None, today=None):
+    try:  # here, not at the top: memory_watch imports this module
+        from . import memory_watch
+    except ImportError:
+        import memory_watch
+    today = today or datetime.date.today()
     out = []
     for home in homes or hermes_homes():
         parent = os.path.basename(os.path.dirname(os.path.normpath(home)))
         label = os.path.basename(os.path.normpath(home)) if parent == "profiles" else "default"
         limits = _memory_limits(home)
+        pending, queue_ops = _pending_queue(home, today)
         files = []
         for name, limit in limits.items():
             text = _read(os.path.join(home, "memories", name), encoding="utf-8-sig")
             if text is None:
                 continue
             entries = _entries(text)
+            queued = set(_queued_entries(entries, queue_ops.get(name, ())))
             chars = len(ENTRY_DELIMITER.join(entries))
             pct = int(chars * 100 / limit) if limit else 0
             status = "over" if chars > limit else ("full" if pct >= MEMORY_FULL_PCT else "ok")
@@ -384,12 +490,18 @@ def audit_memory(homes=None):
                 "status": status,
                 "long_entries": [{"entry": i + 1, "chars": len(e), "start": " ".join(e.split())[:80]}
                                  for i, e in enumerate(entries) if len(e) >= LONG_ENTRY_CHARS],
-                "near_duplicates": _near_duplicates(entries),
+                # entries a queued decision would hit are waiting, not stale: leave them out
+                "near_duplicates": [p for p in _near_duplicates(entries)
+                                    if p[0] not in queued and p[1] not in queued],
                 "missing_paths": [{"entry": i + 1, "paths": m} for i, e in enumerate(entries)
-                                  if (m := _missing_paths(e))],
+                                  if (i + 1) not in queued and (m := _missing_paths(e))],
+                "queued_entries": sorted(queued),
             })
         soul = _read(os.path.join(home, "SOUL.md"))
-        out.append({"home": label, "files": files, "soul_chars": len(soul) if soul is not None else None})
+        out.append({"home": label, "files": files, "soul_chars": len(soul) if soul is not None else None,
+                    "pending": pending, "lost": memory_watch.losses(home),
+                    "drops": len(memory_watch.pending_drops(home)),
+                    "questions": memory_watch.open_questions(home)})
     return out
 
 
@@ -401,7 +513,7 @@ def audit(wiki=None, homes=None, today=None):
     report: dict = {"generated": (today or datetime.date.today()).isoformat()}
     if wiki and os.path.isdir(wiki):
         report["wiki"] = audit_wiki(wiki, today)
-    report["memory"] = audit_memory(homes)
+    report["memory"] = audit_memory(homes, today)
     attention = []
     w = report.get("wiki")
     if w:
@@ -424,6 +536,13 @@ def audit(wiki=None, homes=None, today=None):
                                     if f["near_duplicates"] else "")
                                  + (f", missing home paths in {len(f['missing_paths'])} entries"
                                     if f["missing_paths"] else ""))
+        pending = home.get("pending") or {}
+        if pending.get("count", 0) >= PENDING_MAX or (pending.get("oldest_days") or 0) >= PENDING_DAYS:
+            attention.append(f"memory.{home['home']}.pending: approval queue needs review")
+        for name in dict.fromkeys(loss["file"] for loss in home["lost"]):
+            attention.append(f"memory.{home['home']}.{name}: entries disappeared since the last upkeep")
+        if home["drops"]:
+            attention.append(f"memory.{home['home']}: entries answered \"drop\" wait for removal")
     report["attention"] = attention
     return report
 
@@ -450,7 +569,7 @@ def render_text(report, entry_text=True):
             for item in check["items"][:5]:
                 lines.append("    - " + (json.dumps(item, ensure_ascii=False) if isinstance(item, dict) else item))
         log = w["log"]
-        lines.append(f"  log.md: {log['entries']} entries ({log['oldest']} .. {log['newest']})"
+        lines.append(f"  log.md: {log['entries']} entries, {log['kb']} KB ({log['oldest']} .. {log['newest']})"
                      + (f", rotation due: {log['reason']}" if log["rotation_due"] else ""))
         raw = w["raw"]
         lines.append(f"  raw/: {raw['checked']} hashes checked, {raw['drift']['count']} drift, "
@@ -461,6 +580,17 @@ def render_text(report, entry_text=True):
         parts = [f"{f['file']} {f['chars']}/{f['limit']} {f['pct']}% {f['status']}" for f in home["files"]]
         soul = f", SOUL.md {home['soul_chars']} chars" if home["soul_chars"] is not None else ""
         lines.append(f"Memory [{home['home']}]: " + ("; ".join(parts) or "no memory files") + soul)
+        pending = home.get("pending") or {}
+        if pending.get("count"):
+            age = f", oldest {pending['oldest_days']} days" if pending.get("oldest_days") is not None else ""
+            lines.append(f"    approval queue: {pending['count']} waiting{age}")
+        for loss in home["lost"]:
+            what = "disappeared" if loss["kind"] == "entries" else "lost more than half their text"
+            lines.append(f"    {loss['file']}: {loss['count']} entries {what}"
+                         + (": " + "; ".join(loss["lost"]) if entry_text else ""))
+        if entry_text and home["questions"]:
+            lines.append("    still true? answer with /wiki-audit keep <n> or /wiki-audit drop <n>")
+            lines += [f"      {q['n']}. {q['file']}: {q['preview']}" for q in home["questions"]]
         for f in home["files"]:
             for item in f["missing_paths"]:
                 lines.append(f"    {f['file']} entry {item['entry']}: missing "

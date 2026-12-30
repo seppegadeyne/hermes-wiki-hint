@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.11.0 (2026-12-30)
+
+- Fix: the plugin was silent for every named profile in a multiplexed gateway (the Hermes default),
+  because it read `os.environ`, where Hermes does not put a profile's `.env`. All settings now go
+  through Hermes' scope-aware reader (`hint_settings.py`). (#8)
+- The GitHub note comes at `pr merge` instead of `pr create`. (#9)
+- Pages under `queries/dream` are never suggested (`WIKI_HINT_EXCLUDE`); the upkeep treats such pages
+  as data. (#7)
+- Audit: dated bullets in `log.md` count as entries, and a log over `WIKI_HINT_LOG_MAX_KB` (100) is due
+  for rotation. (#10)
+- Audit: the memory approval queue is reported, and entries with a queued change are left alone. (#4)
+- `hermes wiki-hint memory-edit`: versioned change-set contract with a journal and an entry-level
+  revert. (#5)
+- `hermes wiki-hint lock`: lease on the vault for unattended writers; the upkeep job takes it. (#6)
+- Loss guard: the report names memory entries that disappeared without a recorded change. (#2)
+- "Still true?" questions for old memory entries, answered with `/wiki-audit keep|drop <n>`. (#3)
+- Run `hermes wiki-hint upkeep install` once more after the update: the wrappers changed.
+
 ## 1.10.0 (2026-11-25)
 
 Measured on three agents with a cron schedule and an issue loop (14 days): ~650 loop runs and ~85

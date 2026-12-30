@@ -1,10 +1,12 @@
-"""``hermes wiki-hint upkeep install|status|remove``: set up the weekly upkeep cron job in one command.
+"""The ``hermes wiki-hint`` command: ``upkeep install|status|remove``, ``memory-edit`` and ``lock``.
+
+``upkeep`` sets up the weekly upkeep cron job in one command.
 
 Hermes plugins cannot schedule anything themselves, so the upkeep (MAINTENANCE.md) runs as an ordinary
 cron job of the profile the command runs in. ``install`` writes two small wrapper scripts into that
-profile's ``scripts/`` folder (the audit as JSON for the agent, and the stable ``--attention`` list as the
+profile's ``scripts/`` folder (the audit as JSON for the agent, and the stable attention list as the
 change monitor) and creates the job, or updates it when it already exists (found by its report script),
-so running it again is safe. The wrappers call ``maintenance.py`` of the installed plugin, so plugin
+so running it again is safe. The wrappers call ``report.py`` of the installed plugin, so plugin
 updates need no reinstall.
 """
 
@@ -14,10 +16,13 @@ import shlex
 import sys
 
 try:
-    from . import hint_settings as settings, maintenance
+    from . import hint_settings as settings, maintenance, memory_edit, report, wiki_lock
 except ImportError:  # loaded by path
     import hint_settings as settings
     import maintenance
+    import memory_edit
+    import report
+    import wiki_lock
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 REPORT_SCRIPT = "wiki_upkeep_report.sh"
@@ -83,20 +88,20 @@ def _cron_mode(home):
 
 def wrapper(flag, wiki, homes, archive_glob):
     lines = ["#!/usr/bin/env bash",
-             f"# wiki-hint upkeep: read-only audit ({flag}). Written by `hermes wiki-hint upkeep install`;",
+             f"# wiki-hint upkeep: {'change monitor' if flag else 'audit report'}. Written by `hermes wiki-hint upkeep install`;",
              "# rerun that command instead of editing this file.",
              f"export WIKI_PATH={shlex.quote(wiki)}",
              f"export WIKI_HINT_MAINT_HOMES={shlex.quote(','.join(homes))}"]
     if archive_glob:
         lines.append(f"export WIKI_HINT_ARCHIVE_GLOB={shlex.quote(archive_glob)}")
     for name in ("WIKI_HINT_INDEX_LINE_MAX", "WIKI_HINT_PAGE_MAX_LINES", "WIKI_HINT_LOG_MAX_ENTRIES",
-                 "WIKI_HINT_LOG_ROTATION"):
+                 "WIKI_HINT_LOG_ROTATION", "WIKI_HINT_LOG_MAX_KB"):
         if _env(name):
             lines.append(f"export {name}={shlex.quote(_env(name))}")
-    # maintenance.py is stdlib-only: the system python3 does, and survives Hermes updates (Hermes' own
+    # report.py is stdlib-only: the system python3 does, and survives Hermes updates (Hermes' own
     # interpreter lives under a versioned path). Fall back to the interpreter install ran under.
     lines.append(f"PY=$(command -v python3 || echo {shlex.quote(sys.executable or 'python3')})")
-    lines.append(f"exec \"$PY\" {shlex.quote(os.path.join(PLUGIN_DIR, 'maintenance.py'))} {flag}")
+    lines.append(f"exec \"$PY\" {shlex.quote(os.path.join(PLUGIN_DIR, 'report.py'))} {flag}".rstrip())
     return "\n".join(lines) + "\n"
 
 
@@ -118,8 +123,8 @@ def plan(args):
                                   archive=ARCHIVE_NOTE[lang].format(glob=archive_glob) if archive_glob else "")
     return {
         "home": home, "wiki": wiki, "homes": homes, "schedule": args.schedule or DEFAULT_SCHEDULE,
-        "scripts": {REPORT_SCRIPT: wrapper("--json", wiki, homes, archive_glob),
-                    MONITOR_SCRIPT: wrapper("--attention", wiki, homes, archive_glob)},
+        "scripts": {REPORT_SCRIPT: wrapper("", wiki, homes, archive_glob),
+                    MONITOR_SCRIPT: wrapper("--check", wiki, homes, archive_glob)},
         "job": {"prompt": prompt, "name": JOB_NAME, "script": REPORT_SCRIPT, "monitor_script": MONITOR_SCRIPT,
                 "skills": list(SKILLS), "deliver": args.deliver or "local", "workdir": wiki},
     }
@@ -182,6 +187,13 @@ def install(args, out=print):
     return 0
 
 
+def finish_run(job_id):
+    """on_session_end of a cron run: when it was the upkeep job, release the vault and renew the baseline."""
+    if any(job["id"] == job_id for job in find_job(_cron())):
+        home = _home()
+        report.finish(maintenance.wiki_path(), [home] if _is_profile(home) else maintenance.hermes_homes())
+
+
 def status(args, out=print):
     jobs_mod = _cron()
     found = find_job(jobs_mod)
@@ -234,12 +246,38 @@ def setup_parser(parser):
     upsub.add_parser("status", help="show the upkeep job of this profile")
     rem = upsub.add_parser("remove", help="remove the upkeep job (and its wrapper scripts)")
     rem.add_argument("--keep-scripts", action="store_true")
+    edit = sub.add_parser("memory-edit", help="change MEMORY.md / USER.md through the change-set contract",
+                          description="JSON on stdout; schema and exit codes: docs/memory-change-set.md")
+    edit.add_argument("--contract", action="store_true", help="print the contract version")
+    edit.add_argument("rest", nargs="*", metavar="apply FILE|- / revert ID / show")
+    edit.add_argument("--caller", help="tag recorded with a revert")
+    edit.add_argument("--file", choices=("MEMORY.md", "USER.md"), help="show only this file")
+    edit.add_argument("--json", action="store_true", help="accepted for clarity; output is always JSON")
+    lock = sub.add_parser("lock", help="lease on the vault for unattended writers (protocol: wiki_lock.py)")
+    lock.add_argument("lock_cmd", choices=("acquire", "release", "status"))
+    lock.add_argument("--vault", help="vault path (default: WIKI_PATH)")
+    lock.add_argument("--holder")
+    lock.add_argument("--ttl", help="seconds until the lease expires by itself")
+    lock.add_argument("--wait", help="seconds to wait for another holder")
+    for p in (edit, lock):
+        p.set_defaults(func=handle)
     up.set_defaults(func=handle)
     parser.set_defaults(func=handle)
 
 
+def _options(args, *names):
+    return [x for n in names if getattr(args, n) for x in (f"--{n}", str(getattr(args, n)))]
+
+
 def handle(args):
-    if getattr(args, "wiki_hint_cmd", None) != "upkeep" or not getattr(args, "upkeep_cmd", None):
-        print("usage: hermes wiki-hint upkeep {install,status,remove} [--help]")
+    cmd = getattr(args, "wiki_hint_cmd", None)
+    if cmd == "memory-edit":
+        argv = ["--contract"] if args.contract else args.rest + _options(args, "caller", "file")
+        return memory_edit.contract_main(argv, _home())
+    if cmd == "lock":
+        vault = args.vault or maintenance.wiki_path() or ""
+        return wiki_lock.main([args.lock_cmd, "--vault", vault] + _options(args, "holder", "ttl", "wait"))
+    if cmd != "upkeep" or not getattr(args, "upkeep_cmd", None):
+        print("usage: hermes wiki-hint {upkeep {install,status,remove},memory-edit,lock} [--help]")
         return 2
     return {"install": install, "status": status, "remove": remove}[args.upkeep_cmd](args)

@@ -47,8 +47,8 @@ Three lifecycle hooks and one read-only slash command (`/wiki-audit`, see Upkeep
     worth saving). This keeps the behaviour central, so individual cron
     prompts need no wiki lines.
 - **`transform_tool_result`**: after a tool call that writes to GitHub
-  (`gh`/`ghw` `issue|pr` `create|comment|close`, in a terminal command or an
-  execute_code script) one short note is appended to the result: a durable
+  (`gh`/`ghw` `issue create|comment|close` or `pr merge|comment|close`, in a
+  terminal command or an execute_code script) one short note is appended to the result: a durable
   finding in that issue also belongs in the wiki, with the issue as source.
   Max 2 per session. `pre_llm_call` only runs once per user turn, so in a
   cron job or a loop run (one long turn) this is the only moment a reminder
@@ -80,7 +80,14 @@ up until new memories are refused. Two read-only pieces help:
   files; `/wiki-audit --all` adds the other profiles (sizes only, no entry text).
 - `memory_edit.py`: the only way the upkeep run edits `MEMORY.md` / `USER.md`. It takes Hermes'
   own file lock, matches entries by exact text (entries a live session adds meanwhile survive),
-  keeps the 4 newest backups and writes atomically.
+  keeps the 4 newest backups and writes atomically. Other plugins use it through
+  `hermes wiki-hint memory-edit` ([contract](docs/memory-change-set.md)).
+- `memory_watch.py`: remembers (hashed) what the memory files looked like after the last upkeep. The
+  report names entries that disappeared without a recorded change, and asks about a few old ones:
+  "still true?". Answer with `/wiki-audit keep <n>` or `/wiki-audit drop <n>`; nothing is removed
+  without an answer, and the next upkeep run does the removing.
+- `wiki_lock.py`: a lease file so two unattended writers never work in the vault at the same time
+  (`hermes wiki-hint lock acquire|release|status`; the protocol is in the module's docstring).
 
 The audit and the command never write. Repairs are done by a scheduled agent run that follows
 [MAINTENANCE.md](MAINTENANCE.md): backup first, move memory detail into wiki pages and leave a
@@ -98,12 +105,13 @@ hermes cron run <job_id>                        # optional trial run
 hermes cron resume <job_id>                     # start the weekly schedule
 ```
 
-`install` writes two small wrappers into the profile's `scripts/` folder (the audit as JSON for
-the agent, and the short `--attention` list as change monitor, so a week without changes costs no
+`install` writes two small wrappers into the profile's `scripts/` folder (the audit report for
+the agent, and the short attention list as change monitor, so a week without changes costs no
 agent run) and creates the job: Sunday 05:30, skill `llm-wiki`, workdir = the vault, delivery
 `local`. Running it again updates the same job (it never makes a second one), keeps a pause, and
-picks up new settings. The wrappers call `maintenance.py` of the installed plugin, so
-`hermes plugins update wiki-hint` needs no reinstall.
+picks up new settings. The wrappers call `report.py` of the installed plugin, so
+`hermes plugins update wiki-hint` needs no reinstall (except once when coming from a version before
+1.11.0, whose wrappers call `maintenance.py` and so take no lock and ask no questions).
 
 | Option | Default |
 | --- | --- |
@@ -139,6 +147,7 @@ after install or update. Validate with
 
 Everything is configured through environment variables (for example in
 `~/.hermes/.env`, or a profile's `.env`); the same code runs on every install.
+In a gateway that serves several profiles, each profile gets its own values.
 
 - `WIKI_PATH`: wiki root (an existing directory; `~` and quotes are handled).
   Default: `~/wiki`.
@@ -155,6 +164,8 @@ Everything is configured through environment variables (for example in
 - `WIKI_HINT_EXTRA_STOPWORDS`: comma-separated words never used for page
   matching on this install (default empty). Meant for words that are in almost
   every question but in only a few page names, such as your own company name.
+- `WIKI_HINT_EXCLUDE`: comma-separated wiki folders whose pages are never
+  suggested (default `queries/dream`: pages another plugin writes unattended).
 
 Messages the harness writes itself (a finished background process, a context
 compaction summary, the cron job wrapper; they start with `[IMPORTANT`,

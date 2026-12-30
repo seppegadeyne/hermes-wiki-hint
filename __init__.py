@@ -48,6 +48,7 @@ The save nudge counts research tools by weight: a browser step counts for a
 quarter, since most browser calls are page tests rather than research.
 """
 
+import importlib
 import json
 import os
 import re
@@ -622,18 +623,12 @@ def _pre_llm_call(user_message, is_first_turn=False, session_id=None, **kwargs):
     return {"context": "\n\n".join(parts)}
 
 
-def _maintenance():
-    """The read-only audit module next to this file (works as a package and when loaded by path)."""
+def _sibling(name):
+    """A module next to this file, loaded on first use: the hooks themselves never need these."""
     try:
-        from . import maintenance  # type: ignore[attr-defined]
-        return maintenance
-    except ImportError:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location(
-            "wiki_hint_maintenance", os.path.join(os.path.dirname(os.path.abspath(__file__)), "maintenance.py"))
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
+        return importlib.import_module(f".{name}", __package__)
+    except ImportError:  # this file was loaded by path, not as a plugin package
+        return importlib.import_module(name)
 
 
 def _audit_command(raw_args="", **_kwargs):
@@ -641,10 +636,19 @@ def _audit_command(raw_args="", **_kwargs):
 
     ``--all`` adds the other profiles of the install (sizes only, no entry text: the command may run
     in a chat other people see); ``--json`` returns the raw data for this profile.
+    ``keep <n>`` / ``drop <n>`` answers a "still true?" question of the last upkeep report. It only records
+    the answer: the next upkeep run removes a dropped entry.
     """
     try:
-        m = _maintenance()
+        m = _sibling("maintenance")
         args = str(raw_args or "").split()
+        if args and args[0] in ("keep", "drop"):
+            if len(args) != 2 or not args[1].isdecimal():
+                return "usage: /wiki-audit keep <n> | drop <n>"
+            result = _sibling("memory_watch").answer(m.active_home(), int(args[1]), args[0])
+            if not result["ok"]:
+                return f"Not recorded: {result['error']}"
+            return f"Recorded: {args[0]} {result['file']} entry \"{result['preview']}\""
         homes = m.hermes_homes() if "--all" in args else [m.active_home()]
         report = m.audit(_wiki_path(), homes)
         if "--json" in args and "--all" not in args:
@@ -658,32 +662,24 @@ def register(ctx):
     ctx.register_hook("pre_llm_call", _pre_llm_call)
     ctx.register_hook("post_tool_call", _post_tool_call)
     ctx.register_hook("transform_tool_result", _transform_tool_result)
+    if hasattr(ctx, "current_cron_execution"):
+        def on_session_end(**_kwargs):
+            execution = ctx.current_cron_execution()
+            if execution is not None:
+                _sibling("upkeep").finish_run(execution.job_id)
+        ctx.register_hook("on_session_end", on_session_end)
     if hasattr(ctx, "register_command"):
         ctx.register_command("wiki-audit", handler=_audit_command,
                              description="Read-only health report of the wiki and the memory files")
     if hasattr(ctx, "register_cli_command"):
-        ctx.register_cli_command(name="wiki-hint", help="wiki-hint tools (upkeep cron job)",
+        ctx.register_cli_command(name="wiki-hint", help="wiki-hint tools (upkeep, memory-edit, lock)",
                                  setup_fn=_cli_setup, handler_fn=_cli_handle,
                                  description="Set up the weekly wiki and memory upkeep: hermes wiki-hint upkeep install")
 
 
-def _upkeep():
-    """upkeep.py next to this file (package import or loaded by path), only for the CLI command."""
-    try:
-        from . import upkeep  # type: ignore[attr-defined]
-        return upkeep
-    except ImportError:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location(
-            "wiki_hint_upkeep", os.path.join(os.path.dirname(os.path.abspath(__file__)), "upkeep.py"))
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-
-
 def _cli_setup(parser):
-    _upkeep().setup_parser(parser)
+    _sibling("upkeep").setup_parser(parser)
 
 
 def _cli_handle(args):
-    return _upkeep().handle(args)
+    return _sibling("upkeep").handle(args)

@@ -1,20 +1,26 @@
 """Offline tests for maintenance.py (stdlib only): a synthetic vault and Hermes homes in a temp dir."""
 
+import argparse
+import contextlib
 import datetime
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import shutil
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The test interpreter may be able to import a real Hermes: keep its .env and home out of the tests.
 sys.modules["hermes_cli"] = sys.modules["hermes_constants"] = None
 ENV_KEYS = ("WIKI_PATH", "WIKI_HINT_INDEX_LINE_MAX", "WIKI_HINT_PAGE_MAX_LINES", "WIKI_HINT_LOG_MAX_ENTRIES",
-            "WIKI_HINT_LOG_ROTATION", "WIKI_HINT_ARCHIVE_GLOB", "WIKI_HINT_MAINT_HOMES", "HERMES_HOME")
+            "WIKI_HINT_LOG_MAX_KB", "WIKI_HINT_LOG_ROTATION", "WIKI_HINT_ARCHIVE_GLOB",
+            "WIKI_HINT_MAINT_HOMES", "HERMES_HOME")
 
 
 def load(name, file):
@@ -127,6 +133,69 @@ class WikiChecks(Base):
         r = self.wiki_report(WIKI_HINT_LOG_ROTATION="entries", WIKI_HINT_LOG_MAX_ENTRIES="2")["log"]
         self.assertTrue(r["rotation_due"])
         self.assertEqual((r["entries"], r["oldest"], r["newest"]), (3, "2026-09-01", "2026-10-03"))
+        self.assertEqual(r["reason"], "over 2 entries")  # no live count: stable for change detection
+
+    def test_heading_only_log_count_is_unchanged(self):
+        # The fixture log has "- y" bullets under dated headings: details of those entries, not entries.
+        self.assertEqual(self.wiki_report()["log"]["entries"], 3)
+
+    def test_log_bullet_formats_all_count(self):
+        self.write("log.md", "# Log\n\n"
+                           "- 2026-12-28: colon\n"
+                           "- 2026-12-29 | pipe\n"
+                           "- 2026-12-30 plain text\n"
+                           "- [2026-12-31] bracketed\n"
+                           "* 2027-01-01: star bullet\n")
+        r = self.wiki_report()["log"]
+        self.assertEqual((r["entries"], r["oldest"], r["newest"]), (5, "2026-12-28", "2027-01-01"))
+
+    def test_log_indented_bullets_do_not_count(self):
+        self.write("log.md", "# Log\n\n"
+                           "  - 2026-12-28: nested\n"
+                           "\t- 2026-12-29: tabbed\n"
+                           "- no date here\n")
+        self.assertEqual(self.wiki_report()["log"]["entries"], 0)
+
+    def test_log_bullets_under_a_dated_heading_do_not_count(self):
+        self.write("log.md", "## [2026-12-01] entry\n"
+                           "- 2026-12-02: detail of the entry\n"
+                           "## [2026-12-03] entry\n"
+                           "- 2026-12-04: detail\n"
+                           "# Notes\n\n"
+                           "- 2026-12-05: top level again, counts\n")
+        r = self.wiki_report()["log"]
+        self.assertEqual((r["entries"], r["oldest"], r["newest"]), (3, "2026-12-01", "2026-12-05"))
+
+    def test_log_mixed_headings_and_bullets(self):
+        self.write("log.md", "- 2026-12-01: first bullet\n\n"
+                           "## [2026-12-02] head\n"
+                           "- 2026-12-03: under the heading, does not count\n"
+                           "# Notes\n\n"
+                           "- 2026-12-04: top level again\n")
+        r = self.wiki_report()["log"]
+        self.assertEqual((r["entries"], r["oldest"], r["newest"]), (3, "2026-12-01", "2026-12-04"))
+
+    def test_log_invalid_bullet_date_is_ignored(self):
+        self.write("log.md", "- 2026-13-45: impossible month\n- 2026-02-30: impossible day\n")
+        self.assertEqual(self.wiki_report()["log"]["entries"], 0)
+
+    def test_log_size_limit(self):
+        self.write("log.md", "# Log\n\n" + "x" * 2000 + "\n")
+        r = self.wiki_report()["log"]
+        self.assertFalse(r["rotation_due"])  # default limit is 100 KB
+        self.assertEqual(r["kb"], 2)
+        r = self.wiki_report(WIKI_HINT_LOG_MAX_KB="1")["log"]
+        self.assertTrue(r["rotation_due"])
+        self.assertEqual(r["reason"], "over 1 KB")  # no live size: stable for change detection
+
+    def test_log_reason_order_entries_then_size_then_monthly(self):
+        self.write("log.md", "## [2026-01-01] a\n## [2026-01-02] b\n" + "x" * 2000 + "\n")
+        r = self.wiki_report(WIKI_HINT_LOG_MAX_ENTRIES="1", WIKI_HINT_LOG_MAX_KB="1",
+                             WIKI_HINT_LOG_ROTATION="monthly")["log"]
+        self.assertEqual(r["reason"], "over 1 entries")
+        r = self.wiki_report(WIKI_HINT_LOG_MAX_ENTRIES="5", WIKI_HINT_LOG_MAX_KB="1",
+                             WIKI_HINT_LOG_ROTATION="monthly")["log"]
+        self.assertEqual(r["reason"], "over 1 KB")
 
     def test_raw_hashes_accept_both_body_forms(self):
         raw = self.wiki_report()["raw"]
@@ -193,6 +262,70 @@ class MemoryChecks(Base):
         self.assertTrue(lines)
         self.assertFalse(any("/" in x.split(":", 1)[1] for x in lines), lines)
 
+    def queue(self, name, record):
+        text = record if isinstance(record, str) else json.dumps(record)
+        self.write(os.path.join("pending", "memory", name), text, root=self.home)
+
+    def test_pending_queue_stats_and_bad_records(self):
+        created = datetime.datetime(2026, 9, 21, 12, 0).timestamp()  # local noon: stable date
+        self.queue("a.json", {"id": "a", "created_at": created, "payload": {
+            "target": "memory", "action": "batch", "operations": [
+                {"action": "add", "content": "new fact"},
+                {"action": "remove", "matched_entry": "Alpha fact about the build server and its deploy key rotation"}]}})
+        self.queue("b.json", {"id": "b", "payload": {"target": "user", "action": "add", "content": "x"}})
+        # no created_at: the file mtime is the fallback; pin it so the test does not depend on the clock
+        pinned = datetime.datetime(2026, 10, 1, 12, 0).timestamp()
+        os.utime(os.path.join(self.home, "pending", "memory", "b.json"), (pinned, pinned))
+        self.queue("bad.json", "not json at all")
+        self.queue("list.json", [1, 2, 3])
+        self.queue("nopayload.json", {"id": "c"})
+        self.queue("wrongtype.json", {"id": "d", "payload": "memory"})
+        report = {h["home"]: h for h in self.m.audit_memory([self.home], today=datetime.date(2026, 10, 21))}
+        pending = report["default"]["pending"]
+        self.assertEqual(pending["count"], 2)  # only readable records count
+        self.assertEqual((pending["adds"], pending["removes"]), (2, 1))
+        self.assertEqual(pending["oldest_days"], 30)  # a.json: 2026-09-21; b.json mtime is newer
+        mem = {f["file"]: f for f in report["default"]["files"]}
+        self.assertEqual(mem["MEMORY.md"]["queued_entries"], [1])  # the queued remove hits entry 1
+
+    def test_pending_queue_hides_entries_awaiting_a_decision(self):
+        entry3 = ("Tool lives in ~/exists; old copy in ~/gone-folder/tool, server /etc/nginx/x.conf, "
+                  "<p>/scripts/x.py")
+        self.queue("rm.json", {"payload": {"target": "memory", "action": "remove", "matched_entry": entry3}})
+        self.queue("rp.json", {"payload": {"target": "memory", "action": "replace",
+                                           "old_text": "deploy key rotation schedule", "new_text": "y"}})
+        self.queue("amb.json", {"payload": {"target": "memory", "action": "patch",
+                                            "old_text": "deploy key rotation"}})  # fragment of two entries
+        report = {h["home"]: h for h in self.m.audit_memory([self.home], today=datetime.date(2026, 10, 21))}
+        mem = {f["file"]: f for f in report["default"]["files"]}["MEMORY.md"]
+        self.assertEqual(mem["missing_paths"], [])  # entry 3 is waiting for a decision, not stale
+        self.assertEqual(mem["near_duplicates"], [])  # entry 2 is waiting too
+        self.assertEqual(mem["queued_entries"], [2, 3])
+
+    def test_pending_attention_thresholds(self):
+        os.environ["HERMES_HOME"] = self.home
+        today = datetime.date(2026, 10, 21)
+        self.assertFalse(any("pending" in x for x in self.m.audit(None, [self.home], today=today)["attention"]))
+        old = datetime.datetime(2026, 9, 1, 12, 0).timestamp()  # 50 days old at the fixture's today
+        self.queue("old.json", {"created_at": old, "payload": {"target": "memory", "action": "add"}})
+        lines = [x for x in self.m.audit(None, [self.home], today=today)["attention"] if "pending" in x]
+        self.assertEqual(lines, ["memory.default.pending: approval queue needs review"])
+        # age alone is enough; with the old record gone, only the count threshold can fire
+        os.remove(os.path.join(self.home, "pending", "memory", "old.json"))
+        self.assertFalse(any("pending" in x for x in self.m.audit(None, [self.home], today=today)["attention"]))
+        for i in range(self.m.PENDING_MAX):
+            self.queue(f"n{i}.json", {"payload": {"target": "user", "action": "add", "content": "x"}})
+        lines = [x for x in self.m.audit(None, [self.home], today=today)["attention"] if "pending" in x]
+        self.assertEqual(lines, ["memory.default.pending: approval queue needs review"])  # one line, no numbers
+
+    def test_render_text_shows_queue_without_entry_text(self):
+        self.queue("a.json", {"payload": {"target": "memory", "action": "add",
+                                          "content": "secret-ish queued content"}})
+        report = self.m.audit(None, [self.home], today=datetime.date(2026, 10, 21))
+        text = self.m.render_text(report)
+        self.assertIn("approval queue: 1 waiting", text)
+        self.assertNotIn("secret-ish queued content", text)
+
     def test_a_profile_home_resolves_to_the_whole_install(self):
         os.environ["HERMES_HOME"] = os.path.join(self.home, "profiles", "side")
         self.assertEqual([os.path.basename(h) for h in self.m.hermes_homes()], ["hermes", "side"])
@@ -253,6 +386,85 @@ class Command(Base):
         self.assertEqual([h["home"] for h in data["memory"]], ["default"])
 
 
+class CommandLine(Base):
+    """`hermes wiki-hint ...` through the real argument parser, and the end-of-run hook."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = os.path.join(self.tmp, "hermes")
+        self.write("memories/MEMORY.md", "alpha one two three\n§\nbeta four five six", root=self.home)
+        os.environ.update(HERMES_HOME=self.home, WIKI_PATH=self.wiki)
+        self.plugin = load("wiki_hint_cli_under_test", "__init__.py")
+
+    def cli(self, *argv):
+        parser = argparse.ArgumentParser()
+        self.plugin._cli_setup(parser)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            args = parser.parse_args(argv)
+            code = args.func(args)
+        return code, out.getvalue()
+
+    def test_memory_edit_round_trip(self):
+        self.assertEqual(self.cli("memory-edit", "--contract"), (0, '{"contract_version": 1}\n'))
+        plan = os.path.join(self.tmp, "plan.json")
+        with open(plan, "w", encoding="utf-8") as f:
+            json.dump({"contract_version": 1, "caller": "test:1", "file": "MEMORY.md", "add": ["gamma"], "limit": 500}, f)
+        code, out = self.cli("memory-edit", "apply", plan, "--json")
+        self.assertEqual(code, 0, out)
+        change = json.loads(out)["change_id"]
+        self.assertEqual(self.cli("memory-edit", "revert", change, "--caller", "test:2")[0], 0)
+        self.assertEqual(self.cli("memory-edit", "revert", change)[0], 3)
+        self.assertNotIn("gamma", self.cli("memory-edit", "show", "--file", "MEMORY.md")[1])
+
+    def test_lock(self):
+        self.assertEqual(self.cli("lock", "acquire", "--holder", "a", "--ttl", "60")[0], 0)
+        self.assertEqual(self.cli("lock", "acquire", "--holder", "b", "--ttl", "60")[0], 1)
+        self.assertEqual(self.cli("lock", "acquire", "--holder", "b")[0], 2)
+        self.assertEqual(self.cli("lock", "release", "--holder", "a")[0], 0)
+        self.assertEqual(self.cli("lock", "status"), (0, '{"lease": null}\n'))
+
+    def test_no_subcommand_prints_usage(self):
+        self.assertEqual(self.cli()[0], 2)
+
+    def test_answers_from_the_slash_command(self):
+        watch = self.plugin._sibling("memory_watch")
+        watch.snapshot(self.home, now=1.0)
+        watch.ask(self.home)
+        self.assertIn("still true?", self.plugin._audit_command(""))
+        self.assertNotIn("one two three", self.plugin._audit_command("--all"))  # may run in a shared chat
+        self.assertIn("Recorded: drop", self.plugin._audit_command("drop 1"))
+        self.assertIn("Not recorded", self.plugin._audit_command("keep 9"))
+        self.assertIn("usage", self.plugin._audit_command("keep two"))
+
+    def test_only_the_upkeep_run_releases_the_vault(self):
+        upkeep, hooks = self.plugin._sibling("upkeep"), {}
+        jobs = FakeJobs()
+        job = jobs.create_job(script=upkeep.REPORT_SCRIPT)
+        lease = upkeep.report.holder([self.home])
+        upkeep.wiki_lock.acquire(self.wiki, lease, 60)
+
+        class Ctx:
+            run = None
+
+            def register_hook(self, name, fn):
+                hooks[name] = fn
+
+            def current_cron_execution(self):
+                return self.run
+
+        ctx = Ctx()
+        self.plugin.register(ctx)
+        with mock.patch.object(upkeep, "_cron", lambda: jobs):
+            for run in (None, types.SimpleNamespace(job_id="another")):
+                ctx.run = run
+                hooks["on_session_end"](session_id="s")
+                self.assertIsNotNone(upkeep.wiki_lock.status(self.wiki))
+            ctx.run = types.SimpleNamespace(job_id=job["id"])
+            hooks["on_session_end"](session_id="s")
+        self.assertIsNone(upkeep.wiki_lock.status(self.wiki))
+
+
 class MemoryEdit(unittest.TestCase):
     def setUp(self):
         self.e = load("memory_edit_under_test", "memory_edit.py")
@@ -308,6 +520,65 @@ class MemoryEdit(unittest.TestCase):
         self.assertEqual(res["not_in_backup"], ["live session entry"])
 
 
+class ReportStep(Base):
+    """report.py: lock, audit, questions; and the end of the run."""
+
+    def setUp(self):
+        super().setUp()
+        self.r = load("wiki_hint_report_under_test", "report.py")
+        self.home = os.path.join(self.tmp, "hermes")
+        self.memory("alpha one two three", "beta four five six")
+
+    def memory(self, *entries):
+        self.write("memories/MEMORY.md", "\n§\n".join(entries), root=self.home)
+
+    def run_step(self, step):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = step(self.wiki, [self.home])
+        return code, out.getvalue()
+
+    def test_report_takes_the_lock_and_finish_releases_it(self):
+        code, out = self.run_step(self.r.report)
+        self.assertEqual(code, 0)
+        self.assertIn("attention", json.loads(out))
+        self.assertEqual(self.r.wiki_lock.status(self.wiki)["holder"], self.r.holder([self.home]))
+        self.assertEqual(self.run_step(self.r.report)[0], 0)  # a restarted step renews its own lease
+        self.r.finish(self.wiki, [self.home])
+        self.assertIsNone(self.r.wiki_lock.status(self.wiki))
+
+    def test_another_writer_blocks_report_and_monitor(self):
+        self.r.WAIT_SECONDS = 0
+        self.r.wiki_lock.acquire(self.wiki, "other", 60)
+        for step in (self.r.report, self.r.check):
+            self.assertEqual(self.run_step(step), (1, ""))
+        self.r.finish(self.wiki, [self.home])
+        self.assertEqual(self.r.wiki_lock.status(self.wiki)["holder"], "other")
+
+    def test_two_profiles_on_one_vault_exclude_each_other(self):
+        self.assertNotEqual(self.r.holder(["/x/profiles/a"]), self.r.holder(["/x/profiles/b"]))
+
+    def test_a_loss_is_in_the_attention_list_until_the_run_ends(self):
+        self.r.finish(self.wiki, [self.home])
+        self.memory("beta four five six")
+        for _ in range(2):
+            self.assertIn("MEMORY.md: entries disappeared", self.run_step(self.r.check)[1])
+        self.r.finish(self.wiki, [self.home])
+        self.assertNotIn("disappeared", self.run_step(self.r.check)[1])
+
+    def test_question_answered_drop_reaches_the_next_run(self):
+        w = self.r.memory_watch
+        w.snapshot(self.home, now=1.0)
+        data = json.loads(self.run_step(self.r.report)[1])
+        self.assertEqual(len(data["memory_questions"][self.home]), 2)
+        again = json.loads(self.run_step(self.r.report)[1])
+        self.assertEqual(again["memory_questions"], data["memory_questions"])  # not lost by a second start
+        self.assertTrue(w.answer(self.home, 1, "drop")["ok"])
+        data = json.loads(self.run_step(self.r.report)[1])
+        self.assertEqual(data["memory_drops"][self.home][0]["text"], "alpha one two three")
+        self.assertIn('answered "drop"', self.run_step(self.r.check)[1])
+
+
 class FakeJobs:
     """Stand-in for Hermes' cron.jobs (create/update/pause/get/list/remove)."""
     def __init__(self):
@@ -359,11 +630,10 @@ class UpkeepInstall(Base):
         p = self.u.plan(self.args(archive_glob="*-statuslog-*"))
         self.assertEqual([os.path.basename(h) for h in p["homes"]], ["hermes", "p1"])
         report = p["scripts"][self.u.REPORT_SCRIPT]
-        self.assertTrue(report.rstrip().endswith("maintenance.py --json")
-                        or report.rstrip().endswith("maintenance.py' --json"), report)
+        self.assertRegex(report, r"/report\.py'?\n$")
         self.assertIn(f"export WIKI_PATH='{self.wiki}'", report)  # temp path has a space: quoted
         self.assertIn("WIKI_HINT_ARCHIVE_GLOB='*-statuslog-*'", report)
-        self.assertIn("--attention", p["scripts"][self.u.MONITOR_SCRIPT])
+        self.assertIn("--check", p["scripts"][self.u.MONITOR_SCRIPT])
         self.assertEqual(p["job"]["skills"], ["llm-wiki"])
         self.assertEqual(p["job"]["workdir"], self.wiki)
         self.assertIn("MAINTENANCE.md", p["job"]["prompt"])

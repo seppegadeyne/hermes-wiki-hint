@@ -1,6 +1,6 @@
 # Constraints
 
-Last reviewed: 2026-11-25
+Last reviewed: 2026-12-30
 
 ## Floor (always enforced)
 - The plugin never writes to the wiki from hooks (see AGENTS.md).
@@ -14,13 +14,13 @@ Last reviewed: 2026-11-25
 ## Enforced with numbers
 | Dimension | Rule | Checked by | Runs at |
 |---|---|---|---|
-| Tests | all pass (76 total today: 52 + 24) | `python3 test_wiki_hint.py` and `python3 test_maintenance.py` | every change |
+| Tests | all pass (146 total today) | `for t in test_*.py; do python3 $t; done` | every change |
 | Plugin validity | doctor passes | `hermes plugins doctor . --ci` | every change |
 
 ## Measured, not yet enforced (ratchets)
 | Metric | Today | Direction | Command |
 |---|---|---|---|
-| `# type: ignore` comments | 2 | must not grow | `git grep -nE "# noqa\|# type: ignore" \| wc -l` |
+| `# type: ignore` comments | 0 | must not grow | `git grep -nE "# noqa\|# type: ignore" \| wc -l` |
 | Bare `except:` | 0 | must stay 0 | `git grep -nE "except:" -- '*.py' \| wc -l` |
 | Skipped tests | 0 | must stay 0 | `git grep -nE "pytest.mark.skip\|unittest.skip\|\.skip\(" \| wc -l` |
 

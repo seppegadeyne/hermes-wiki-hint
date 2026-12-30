@@ -16,12 +16,17 @@ environment variables, never in edits to `__init__.py`:
   `subagent,tool,oneshot`; matched against the hook's `platform`, Hermes'
   session source labels and `HERMES_SESSION_SOURCE`).
 - `WIKI_HINT_EXTRA_STOPWORDS`: words never used for matching (default empty).
+- `WIKI_HINT_EXCLUDE`: folders never suggested (default `queries/dream`).
+
+Read every setting and the Hermes home through `hint_settings.py`, never `os.environ`: in a gateway that
+serves several profiles a profile's `.env` is not in the environment. 1.10.0 read `os.environ` and was
+silent on nine installs for five weeks.
 
 Rules:
 - No private paths, hostnames or names in code, comments, tests or docs.
   Docstrings and comments are English. Add new user-facing text to every
   language in `MESSAGES`.
-- Tests (`python3 test_wiki_hint.py` and `python3 test_maintenance.py`,
+- Tests (every `test_*.py`, e.g. `for t in test_*.py; do python3 $t; done`,
   stdlib, offline, synthetic wiki and Hermes homes) must pass; assert on
   markers/slugs, not on the exact injected wording.
 - Validate with `hermes plugins doctor <plugin-dir> --ci`.
@@ -120,7 +125,8 @@ Rules:
 ## Findings database: GitHub writes and unattended runs (since 1.10.0)
 
 - `transform_tool_result` appends the `issue` note to a terminal `command` / execute_code `code`
-  matching `GH_WRITE_RE` (gh/ghw issue|pr create|comment|close); max MAX_ISSUE_NOTES_PER_SESSION,
+  matching `GH_WRITE_RE` (gh/ghw issue create|comment|close, pr merge|comment|close; `pr create` was
+  dropped in 1.11.0: 4 of 104 notes led to a write, and it used up the cap before the merge); max MAX_ISSUE_NOTES_PER_SESSION,
   skipped, quiet and failed calls excluded. It only adds text to the result; it never writes.
 - Never decorate a call without `session_id`: tool calls inside an execute_code script come that
   way and the script parses their result as JSON (the note would crash it after the issue exists).
@@ -133,8 +139,10 @@ Rules:
   installs set `WIKI_HINT_SKIP_SOURCES=subagent,tool`.
 - GitHub issues stay the work queue; the wiki holds knowledge that outlives an issue and links to
   it. Never phrase the instructions as "not in the wiki because it is already in GitHub".
-- Measuring: some Hermes builds keep no `api_content`, so `[wiki-hint]` in state.db reads 0 there
-  while the hook is live. Prove it with a probe that imports the plugin with the profile's .env.
+- Measuring: some Hermes builds keep no `api_content`, so hints are not in state.db there, but the
+  GitHub note is part of the stored tool result. Zero notes in weeks of `gh` writes means the hook is
+  dead. The only proof is a real run (`hermes -p <profile> -z` that quotes its `[wiki-hint]` texts); a
+  probe that loads the profile's .env itself hides exactly the bug it should find.
 
 ## Cron mode (since 1.2.0)
 
@@ -162,3 +170,16 @@ Rules:
   `WIKI_HINT_MAINT_HOMES`), never code edits per install.
 
 - Read CONSTRAINTS.md before writing code. Never weaken it to make a change pass; tightening is fine.
+
+## Upkeep modules (since 1.11.0)
+
+- `report.py` = the cron report step (lock, audit, questions) and its `--check` monitor. `maintenance.py`
+  stays read-only; the state of the loss guard lives in `$HERMES_HOME/plugin-data/wiki-hint/`.
+- Attention lines feed change detection: never put a live number in them.
+- The lease and the new baseline are handled by `on_session_end` of the upkeep job (`upkeep.finish_run`).
+
+## Tried and rejected (measure before trying again)
+
+- IDF ranking and more stopwords (five weeks, 1,755 lines, 11% read): same read rate; a higher threshold
+  only trades read lines for shown lines.
+- Page matches for cron jobs from the task text behind the harness preamble: 51 of 810 lines read (6%).
