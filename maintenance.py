@@ -247,8 +247,8 @@ def _audit_log(text, today):
         if m:
             dates.append(m.group(1))
             dated_section = True
-        elif line.startswith("#"):
-            dated_section = False  # a heading that is not dated closes the section
+        elif line.startswith(("# ", "## ")):
+            dated_section = False  # a heading of the same level closes it; ### and #tags are details
         elif not dated_section:
             m = LOG_BULLET_RE.match(line)
             if m:
@@ -320,6 +320,10 @@ def _audit_raw(wiki):
 
 def active_home():
     return settings.hermes_home()
+
+
+def is_profile(home):
+    return os.path.basename(os.path.dirname(os.path.normpath(home))) == "profiles"
 
 
 def hermes_homes(configured=True):
@@ -593,8 +597,8 @@ def render_text(report, entry_text=True):
             lines.append(f"    {loss['file']}: {loss['count']} entries {what}"
                          + (": " + "; ".join(loss["lost"]) if entry_text else ""))
         if entry_text and home["questions"]:
-            lines.append("    still true? answer with /wiki-audit keep <n> or /wiki-audit drop <n>")
-            lines += [f"      {q['n']}. {q['file']}: {q['preview']}" for q in home["questions"]]
+            lines.append("    still true? answer with /wiki-audit keep <id> or /wiki-audit drop <id>")
+            lines += [f"      {q['id']} {q['file']}: {q['preview']}" for q in home["questions"]]
         for f in home["files"]:
             for item in f["missing_paths"]:
                 lines.append(f"    {f['file']} entry {item['entry']}: missing "

@@ -37,17 +37,22 @@ KEEP_REST_DAYS = 90
 LOSS_SHARE = 0.25
 REWORD_SHARE = 0.6
 DAY = 86400
+ID_CHARS = 8
 HIDDEN = "(hidden: looks like a secret)"
 
-PREFIX_SECRET_RE = re.compile(r"\b(?:sk-|ghp_|gho_|github_pat_|xox[bp]-|AKIA|AIza)\w")  # not "task-", "disk-"
+PREFIX_SECRET_RE = re.compile(r"\b(?:sk-|ghp_|gho_|github_pat_|xox[bp]-|glpat-|AKIA|AIza)\w")  # not "task-", "disk-"
 PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
-LABEL_SECRET_RE = re.compile(r"(?i)(password|passwd|secret|token|api key|api_key)\s*[:=]\s*\S{6,}")
+LABEL_SECRET_RE = re.compile(
+    r"(?i)\b(?:password|passwd|passphrase|wachtwoord|passwoord|pincode|secret|token|api[-_ ]?key|credentials?)\b"
+    r"(?:\s*[:=]\s*\S{3,}|\s+(?:is|was)\s+\S{3,}|\s+(?=\S*\d)\S{8,})")
+URL_SECRET_RE = re.compile(r"://[^\s/:@]*:[^\s/@]+@")
 LONG_RUN_RE = re.compile(r"[A-Za-z0-9+/_-]{32,}")
 
 
 def looks_secret(text):
     """True when the text carries a credential, so nothing readable of it may be stored."""
-    if PRIVATE_KEY_RE.search(text) or LABEL_SECRET_RE.search(text) or PREFIX_SECRET_RE.search(text):
+    if PRIVATE_KEY_RE.search(text) or LABEL_SECRET_RE.search(text) or PREFIX_SECRET_RE.search(text) \
+            or URL_SECRET_RE.search(text):
         return True
     for match in LONG_RUN_RE.finditer(text):
         run = match.group(0)
@@ -72,6 +77,12 @@ def _empty_state():
     return {"version": 1, "files": {}, "questions": {}, "asked": []}
 
 
+def _is_entry(e):
+    return (isinstance(e, dict) and isinstance(e.get("fp"), str) and isinstance(e.get("chars"), int)
+            and isinstance(e.get("words"), list) and all(isinstance(w, str) for w in e["words"])
+            and isinstance(e.get("first_seen"), (int, float)) and isinstance(e.get("preview"), (str, type(None))))
+
+
 def _load_state(home):
     try:
         with open(_state_path(home), encoding="utf-8") as f:
@@ -86,13 +97,13 @@ def _load_state(home):
         if isinstance(rec, dict) and isinstance(rec.get("entries"), list):
             at = rec.get("at")
             state["files"][name] = {"at": at if isinstance(at, (int, float)) else 0,
-                                    "entries": [e for e in rec["entries"] if isinstance(e, dict)]}
+                                    "entries": [e for e in rec["entries"] if _is_entry(e)]}
     questions = data.get("questions")
     if isinstance(questions, dict):
         state["questions"] = {k: v for k, v in questions.items() if isinstance(v, dict)}
     asked = data.get("asked")
     if isinstance(asked, list):
-        state["asked"] = [a for a in asked if isinstance(a, dict)]
+        state["asked"] = [fp for fp in asked if isinstance(fp, str)]
     return state
 
 
@@ -200,8 +211,11 @@ def losses(home, now=None):
         unaccounted, shrunk = [], []
         for r in old:
             fp = r.get("fp")
-            if fp in cur_fps or fp in gone or not r.get("words"):
-                continue  # same fp, journal says it was removed, or no words to match on
+            if fp in cur_fps or fp in gone:
+                continue  # still there, or the journal says it was removed on purpose
+            if not r["words"]:  # nothing to recognise a rewording by (an entry in another script)
+                unaccounted.append(r)
+                continue
             words = set(r["words"])
             if any(len(words & (new_words | w)) / len(words) >= REWORD_SHARE for _, _, w in cur):
                 continue  # reworded, merged or split into current entries
@@ -227,15 +241,14 @@ def open_questions(home, state=None):
     """The last asked list without the answered ones and the entries that are gone (read only)."""
     state = state or _load_state(home)
     recs = {r.get("fp"): r for rec in state["files"].values() for r in rec["entries"]}
-    current = {_fp(t) for name in FILES for t in _read_entries(home, name)}
-    return [{"n": a.get("n"), "file": a.get("file"), "chars": recs[a["fp"]].get("chars"),
-             "preview": recs[a["fp"]].get("preview")}
-            for a in state["asked"] if a.get("fp") in recs and a["fp"] in current
-            and (state["questions"].get(a["fp"]) or {}).get("answer") is None]
+    current = {_fp(t): name for name in FILES for t in _read_entries(home, name)}
+    return [{"id": fp[:ID_CHARS], "file": name, "chars": recs[fp]["chars"], "preview": recs[fp]["preview"]}
+            for fp in state["asked"] if fp in recs and (name := current.get(fp))
+            and (state["questions"].get(fp) or {}).get("answer") is None]
 
 
 def ask(home, now=None, limit=3):
-    """Number the oldest stale entries and mark them asked; [] when nothing qualifies. Asked again
+    """Pick the oldest stale entries and mark them asked; [] when nothing qualifies. Asked again
     within a day (a restarted report step) it returns the questions that are still open."""
     now = _now(now)
     _ensure_folder(home)
@@ -265,31 +278,33 @@ def ask(home, now=None, limit=3):
                 cands.append((first_seen, order, fp))
         cands.sort()
         state["asked"] = []
-        for n, (_, order, fp) in enumerate(cands[:limit], 1):
+        for _, _, fp in cands[:limit]:
             questions[fp] = {"asked": now, "answer": None, "answered": None}
-            state["asked"].append({"n": n, "file": FILES[order], "fp": fp})
+            state["asked"].append(fp)
         _save_state(home, state)
         return open_questions(home, state)
 
 
-def answer(home, n, verdict, now=None):
-    """Record keep/drop for number n of the last asked list; answers may be changed."""
+def answer(home, qid, verdict, now=None):
+    """Record keep/drop for a question. The id comes from the entry's text, so an answer to an older
+    report, or one meant for another profile, can never hit a different entry. Answers may be changed."""
     now = _now(now)
     if verdict not in ("keep", "drop"):
         return {"ok": False, "error": "verdict must be 'keep' or 'drop'"}
-    _ensure_folder(home)
+    unknown = {"ok": False, "unknown": True, "error": f"unknown question {qid}"}
+    if not re.fullmatch(rf"[0-9a-f]{{{ID_CHARS}}}", str(qid)) or not os.path.exists(_state_path(home)):
+        return unknown
     with memory_edit.file_lock(_state_path(home)):
         state = _load_state(home)
-        item = next((a for a in state["asked"] if a.get("n") == n), None)
-        if not item or not item.get("fp"):
-            return {"ok": False, "error": f"unknown question number {n}"}
-        fp, name = item["fp"], item.get("file")
-        if fp not in {_fp(t) for t in _read_entries(home, name or "")}:
+        fps = [fp for fp in state["questions"] if fp.startswith(qid)]
+        if len(fps) != 1:
+            return unknown
+        name = next((n for n in FILES if fps[0] in {_fp(t) for t in _read_entries(home, n)}), None)
+        if name is None:
             return {"ok": False, "error": "the entry changed since it was asked"}
-        preview = next((r.get("preview") for r in state["files"].get(name, {}).get("entries", [])
-                        if r.get("fp") == fp), None)
-        q = state["questions"].get(fp) or {}
-        state["questions"][fp] = {"asked": q.get("asked", now), "answer": verdict, "answered": now}
+        preview = next((r["preview"] for r in state["files"].get(name, {}).get("entries", [])
+                        if r["fp"] == fps[0]), None)
+        state["questions"][fps[0]].update(answer=verdict, answered=now)
         _save_state(home, state)
     return {"ok": True, "file": name, "preview": preview}
 

@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -202,6 +203,10 @@ class WikiChecks(Base):
         self.assertEqual(raw["checked"], 3)
         self.assertEqual([x["file"] for x in raw["drift"]["items"]], [os.path.join("raw", "articles", "drift.md")])
         self.assertEqual(raw["unparsable"]["count"], 1)
+
+    def test_log_details_do_not_close_a_dated_section(self):
+        text = "## [2026-12-01] a\n### Details\n- 2026-12-02: x\n#tag\n- 2026-12-03: y\n## [2026-12-04] b\n"
+        self.assertEqual(self.m._audit_log(text, datetime.date(2026, 12, 30))["entries"], 2)
 
 
 class MemoryChecks(Base):
@@ -426,19 +431,33 @@ class CommandLine(Base):
     def test_answers_from_the_slash_command(self):
         watch = self.plugin._sibling("memory_watch")
         watch.snapshot(self.home, now=1.0)
-        watch.ask(self.home)
+        qid = watch.ask(self.home)[0]["id"]
         self.assertIn("still true?", self.plugin._audit_command(""))
         self.assertNotIn("one two three", self.plugin._audit_command("--all"))  # may run in a shared chat
-        self.assertIn("Recorded: drop", self.plugin._audit_command("drop 1"))
-        self.assertIn("Not recorded", self.plugin._audit_command("keep 9"))
-        self.assertIn("usage", self.plugin._audit_command("keep two"))
+        self.assertIn("Recorded: drop", self.plugin._audit_command(f"drop {qid}"))
+        self.assertIn("Not recorded", self.plugin._audit_command("keep 1"))
+        self.assertIn("usage", self.plugin._audit_command("keep"))
 
-    def test_only_the_upkeep_run_releases_the_vault(self):
-        upkeep, hooks = self.plugin._sibling("upkeep"), {}
-        jobs = FakeJobs()
-        job = jobs.create_job(script=upkeep.REPORT_SCRIPT)
-        lease = upkeep.report.holder([self.home])
-        upkeep.wiki_lock.acquire(self.wiki, lease, 60)
+    def test_an_answer_reaches_the_profile_that_was_asked(self):
+        watch, side = self.plugin._sibling("memory_watch"), os.path.join(self.home, "profiles", "side")
+        self.write("memories/MEMORY.md", "side entry of long ago", root=side)
+        for home in (self.home, side):
+            watch.snapshot(home, now=1.0)
+        root_id, side_id = watch.ask(self.home)[0]["id"], watch.ask(side)[0]["id"]
+        self.assertIn("side entry", self.plugin._audit_command(f"drop {side_id}"))
+        self.assertEqual((len(watch.pending_drops(side)), watch.pending_drops(self.home)), (1, []))
+        os.environ["HERMES_HOME"] = side  # a named profile answers for itself only
+        self.assertIn("Not recorded", self.plugin._audit_command(f"drop {root_id}"))
+        self.assertEqual(watch.pending_drops(self.home), [])
+
+    def test_the_hook_ends_the_run_the_way_it_was_installed(self):
+        """Other vault and homes than the environment says: the wrapper knows, the plugin does not."""
+        upkeep, hooks, jobs = self.plugin._sibling("upkeep"), {}, FakeJobs()
+        vault = os.path.join(self.tmp, "other vault")
+        os.makedirs(vault)
+        side = os.path.join(self.home, "profiles", "side")
+        os.makedirs(os.path.join(side, "memories"))
+        os.environ["HERMES_HOME"] = side
 
         class Ctx:
             run = None
@@ -451,14 +470,27 @@ class CommandLine(Base):
 
         ctx = Ctx()
         self.plugin.register(ctx)
-        with mock.patch.object(upkeep, "_cron", lambda: jobs):
-            for run in (None, types.SimpleNamespace(job_id="another")):
-                ctx.run = run
-                hooks["on_session_end"](session_id="s")
-                self.assertIsNotNone(upkeep.wiki_lock.status(self.wiki))
-            ctx.run = types.SimpleNamespace(job_id=job["id"])
-            hooks["on_session_end"](session_id="s")
-        self.assertIsNone(upkeep.wiki_lock.status(self.wiki))
+        script = os.path.join(side, "scripts", upkeep.REPORT_SCRIPT)
+        with mock.patch.object(upkeep, "_cron", lambda: jobs), contextlib.redirect_stdout(io.StringIO()):
+            self.cli("upkeep", "install", "--wiki", vault, "--homes", "all")
+            job_id = next(iter(jobs.jobs))
+
+            def run(end, **flags):
+                subprocess.run(["bash", script], check=True, capture_output=True)
+                self.assertIsNotNone(upkeep.wiki_lock.status(vault))
+                ctx.run = end and types.SimpleNamespace(job_id=end)
+                hooks["on_session_end"](session_id="s", **flags)
+                return upkeep.wiki_lock.status(vault) is None
+
+            self.assertFalse(run(None, completed=True))
+            self.assertFalse(run("another", completed=True))
+            state = os.path.join(self.home, "plugin-data", "wiki-hint", "memory-watch.json")
+            self.assertTrue(run(job_id, completed=False, failed=True))
+            with open(state, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["files"], {})  # no new baseline after a failure
+            self.assertTrue(run(job_id, completed=True, failed=False, interrupted=False))
+            with open(state, encoding="utf-8") as f:
+                self.assertEqual(len(json.load(f)["files"]["MEMORY.md"]["entries"]), 2)
 
 
 class MemoryEdit(unittest.TestCase):
@@ -562,6 +594,21 @@ class ReportStep(Base):
         self.r.finish(self.wiki, [self.home])
         self.assertNotIn("disappeared", self.run_step(self.r.check)[1])
 
+    def test_a_failed_run_keeps_the_loss(self):
+        self.r.finish(self.wiki, [self.home])
+        self.memory("beta four five six")
+        self.r.wiki_lock.acquire(self.wiki, self.r.holder([self.home]), 60)
+        self.r.finish(self.wiki, [self.home], completed=False)
+        self.assertIsNone(self.r.wiki_lock.status(self.wiki))
+        self.assertIn("disappeared", self.run_step(self.r.check)[1])
+
+    def test_the_lock_is_released_when_the_snapshot_fails(self):
+        self.r.wiki_lock.acquire(self.wiki, self.r.holder([self.home]), 60)
+        with mock.patch.object(self.r.memory_watch, "snapshot", side_effect=OSError("read-only")):
+            with self.assertRaises(OSError):
+                self.r.finish(self.wiki, [self.home])
+        self.assertIsNone(self.r.wiki_lock.status(self.wiki))
+
     def test_question_answered_drop_reaches_the_next_run(self):
         w = self.r.memory_watch
         w.snapshot(self.home, now=1.0)
@@ -569,7 +616,8 @@ class ReportStep(Base):
         self.assertEqual(len(data["memory_questions"][self.home]), 2)
         again = json.loads(self.run_step(self.r.report)[1])
         self.assertEqual(again["memory_questions"], data["memory_questions"])  # not lost by a second start
-        self.assertTrue(w.answer(self.home, 1, "drop")["ok"])
+        first = data["memory_questions"][self.home][0]["id"]
+        self.assertTrue(w.answer(self.home, first, "drop")["ok"])
         data = json.loads(self.run_step(self.r.report)[1])
         self.assertEqual(data["memory_drops"][self.home][0]["text"], "alpha one two three")
         self.assertIn('answered "drop"', self.run_step(self.r.check)[1])
@@ -626,7 +674,7 @@ class UpkeepInstall(Base):
         p = self.u.plan(self.args(archive_glob="*-statuslog-*"))
         self.assertEqual([os.path.basename(h) for h in p["homes"]], ["hermes", "p1"])
         report = p["scripts"][self.u.REPORT_SCRIPT]
-        self.assertRegex(report, r"/report\.py'?\n$")
+        self.assertRegex(report, r"/report\.py'? \"\$@\"\n$")
         self.assertIn(f"export WIKI_PATH='{self.wiki}'", report)  # temp path has a space: quoted
         self.assertIn("WIKI_HINT_ARCHIVE_GLOB='*-statuslog-*'", report)
         self.assertIn("--check", p["scripts"][self.u.MONITOR_SCRIPT])

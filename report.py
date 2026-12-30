@@ -1,20 +1,21 @@
 """The report step of the upkeep cron job: take the vault lock, print the audit as JSON for the agent.
 
 Called by the wrapper that `hermes wiki-hint upkeep install` writes. The lease is taken here because this
-script runs right before the agent; it exits before the agent starts, so the plugin releases the lease when
-the run ends (`finish`), and the TTL covers a run that crashed. ``--check`` is the change monitor: it prints
+script runs right before the agent; it exits before the agent starts, so when the run ends the plugin calls
+the same wrapper with ``--finish`` (or ``--release`` after a failed run), and the TTL covers a crash. ``--check`` is the change monitor: it prints
 the stable attention list, and fails while another writer holds the vault. A failing monitor leaves Hermes'
 stored state alone, so the run is retried at the next tick instead of being lost.
 """
 
+import hashlib
 import json
 import os
-import re
 import sys
 
 try:
-    from . import maintenance, memory_queue, memory_watch, wiki_lock
+    from . import hint_settings as settings, maintenance, memory_queue, memory_watch, wiki_lock
 except ImportError:  # run as a script
+    import hint_settings as settings
     import maintenance
     import memory_queue
     import memory_watch
@@ -25,8 +26,12 @@ WAIT_SECONDS = 60
 
 
 def holder(homes):
-    """One name per install or profile: two profiles that share a vault must exclude each other."""
-    return "wiki-hint-upkeep:" + (re.sub(r"[^A-Za-z0-9._-]", "-", os.path.basename(os.path.normpath(homes[0])))[:60])
+    """One name per upkeep job (the wrapper exports it), so two jobs that share a vault exclude each other."""
+    return settings.env("WIKI_HINT_UPKEEP_HOLDER") or holder_name(homes[0])
+
+
+def holder_name(home):
+    return "wiki-hint-upkeep:" + hashlib.sha256(os.path.realpath(home).encode()).hexdigest()[:12]
 
 
 def _busy(lease):
@@ -60,12 +65,19 @@ def report(wiki, homes):
     return 0
 
 
-def finish(wiki, homes):
-    """End of the agent run: the memory files as they are now are the new baseline of the loss guard."""
-    for home in homes:
-        memory_watch.snapshot(home)
-    if wiki:
+def finish(wiki, homes, completed=True):
+    """End of the agent run. Only a completed run makes the memory files as they are now the new baseline
+    of the loss guard: after a failed one the losses were not looked at yet."""
+    try:
+        for home in homes if completed else ():
+            memory_watch.snapshot(home)
+    finally:
         wiki_lock.release(wiki, holder(homes))
+    return 0
+
+
+STEPS = {"": report, "--check": check, "--finish": finish,
+         "--release": lambda wiki, homes: finish(wiki, homes, completed=False)}
 
 
 def main(argv=None):
@@ -74,7 +86,13 @@ def main(argv=None):
     if not wiki:
         print("wiki not found (WIKI_PATH)", file=sys.stderr)
         return 1
-    return (check if args == ["--check"] else report)(wiki, maintenance.hermes_homes())
+    # A profile can be deleted after the install: do not recreate its folder.
+    homes = [home for home in maintenance.hermes_homes() if os.path.isdir(home)]
+    step = STEPS.get(" ".join(args))
+    if step is None or not homes:
+        print("usage: report.py [--check | --finish | --release]" if homes else "no Hermes home found", file=sys.stderr)
+        return 2
+    return step(wiki, homes)
 
 
 if __name__ == "__main__":

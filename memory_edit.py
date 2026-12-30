@@ -1,7 +1,7 @@
 """Edit a Hermes memory file (MEMORY.md / USER.md) the way Hermes itself does: under its lock.
 
 For the scheduled upkeep run (MAINTENANCE.md), which may edit the memory files of profiles it does
-not run in, where the memory tool cannot reach. The plugin's hooks never import this module.
+not run in, where the memory tool cannot reach. The prompt and tool hooks never import this module.
 
 Hermes writes memory under an exclusive flock on ``<file>.lock`` and replaces the file atomically
 (tools/memory_tool_store.py). This helper does the same: it takes the lock, re-reads the file,

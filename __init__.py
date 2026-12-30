@@ -1,6 +1,6 @@
 """wiki-hint - Hermes plugin.
 
-Three hooks (transform_tool_result: after a `gh issue create|comment|close` or `gh pr merge|comment|close`, a one-line note
+Four hooks (on_session_end: the end of the upkeep cron job; transform_tool_result: after a `gh issue create|comment|close` or `gh pr merge|comment|close`, a one-line note
 to record a durable finding in the wiki with a link to the issue; capped per session) plus:
 - pre_llm_call: injects a short wiki reminder plus the most relevant wiki pages
   (keyword overlap with the user message), and a one-off "save this" nudge
@@ -9,8 +9,8 @@ to record a durable finding in the wiki with a link to the issue; capped per ses
 
 The plugin NEVER writes to the wiki itself; it only nudges the model towards
 the llm-wiki skill (orient first, raw/ + sha256, update index/log). The
-/wiki-audit command and maintenance.py only read (see MAINTENANCE.md for the
-scheduled upkeep that acts on their report).
+/wiki-audit command only reads, apart from recording a "keep" or "drop" answer in
+the plugin's own state (see MAINTENANCE.md for the upkeep that acts on it).
 
 One codebase for every install. Behaviour is configured via environment
 variables (e.g. in ~/.hermes/.env), never by editing this file:
@@ -636,19 +636,25 @@ def _audit_command(raw_args="", **_kwargs):
 
     ``--all`` adds the other profiles of the install (sizes only, no entry text: the command may run
     in a chat other people see); ``--json`` returns the raw data for this profile.
-    ``keep <n>`` / ``drop <n>`` answers a "still true?" question of the last upkeep report. It only records
+    ``keep <id>`` / ``drop <id>`` answers a "still true?" question of the last upkeep report. It only records
     the answer: the next upkeep run removes a dropped entry.
     """
     try:
         m = _sibling("maintenance")
         args = str(raw_args or "").split()
         if args and args[0] in ("keep", "drop"):
-            if len(args) != 2 or not args[1].isdecimal():
-                return "usage: /wiki-audit keep <n> | drop <n>"
-            result = _sibling("memory_watch").answer(m.active_home(), int(args[1]), args[0])
-            if not result["ok"]:
-                return f"Not recorded: {result['error']}"
-            return f"Recorded: {args[0]} {result['file']} entry \"{result['preview']}\""
+            if len(args) != 2:
+                return "usage: /wiki-audit keep <id> | drop <id>"
+            home = m.active_home()
+            # The root profile's upkeep asks for every profile; a named profile answers for itself only.
+            homes = [home] if m.is_profile(home) else m.hermes_homes()
+            for home in homes:
+                result = _sibling("memory_watch").answer(home, args[1], args[0])
+                if result["ok"]:
+                    return f"Recorded: {args[0]} {result['file']} entry \"{result['preview']}\""
+                if not result.get("unknown"):
+                    break
+            return f"Not recorded: {result['error']}"
         homes = m.hermes_homes() if "--all" in args else [m.active_home()]
         report = m.audit(_wiki_path(), homes)
         if "--json" in args and "--all" not in args:
@@ -663,10 +669,10 @@ def register(ctx):
     ctx.register_hook("post_tool_call", _post_tool_call)
     ctx.register_hook("transform_tool_result", _transform_tool_result)
     if hasattr(ctx, "current_cron_execution"):
-        def on_session_end(**_kwargs):
+        def on_session_end(completed=None, failed=None, interrupted=None, **_kwargs):
             execution = ctx.current_cron_execution()
             if execution is not None:
-                _sibling("upkeep").finish_run(execution.job_id)
+                _sibling("upkeep").finish_run(execution.job_id, bool(completed) and not failed and not interrupted)
         ctx.register_hook("on_session_end", on_session_end)
     if hasattr(ctx, "register_command"):
         ctx.register_command("wiki-audit", handler=_audit_command,

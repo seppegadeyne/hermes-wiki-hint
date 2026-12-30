@@ -16,7 +16,7 @@
   revert. (#5)
 - `hermes wiki-hint lock`: lease on the vault for unattended writers; the upkeep job takes it. (#6)
 - Loss guard: the report names memory entries that disappeared without a recorded change. (#2)
-- "Still true?" questions for old memory entries, answered with `/wiki-audit keep|drop <n>`. (#3)
+- "Still true?" questions for old memory entries, answered with `/wiki-audit keep|drop <id>`. (#3)
 - Run `hermes wiki-hint upkeep install` once more after the update: the wrappers changed.
 
 ## 1.10.0 (2026-11-25)

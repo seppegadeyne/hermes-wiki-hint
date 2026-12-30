@@ -15,7 +15,8 @@ writing anything itself.
 
 ## What it does
 
-Three lifecycle hooks and one read-only slash command (`/wiki-audit`, see Upkeep below), no tools:
+Four lifecycle hooks (the fourth, `on_session_end`, only ends the upkeep cron job) and one slash
+command (`/wiki-audit`, see Upkeep below), no tools:
 
 - **`pre_llm_call`** (context injection):
   - *First turn of a session*: injects a short reminder that a wiki exists at
@@ -84,7 +85,7 @@ up until new memories are refused. Two read-only pieces help:
   `hermes wiki-hint memory-edit` ([contract](docs/memory-change-set.md)).
 - `memory_watch.py`: remembers (hashed) what the memory files looked like after the last upkeep. The
   report names entries that disappeared without a recorded change, and asks about a few old ones:
-  "still true?". Answer with `/wiki-audit keep <n>` or `/wiki-audit drop <n>`; nothing is removed
+  "still true?". Answer with `/wiki-audit keep <id>` or `/wiki-audit drop <id>`; nothing is removed
   without an answer, and the next upkeep run does the removing.
 - `memory_queue.py`: Hermes stages every edit or removal its background review proposes for your
   approval. The upkeep run goes through that queue: it applies what loses nothing, saves facts from
@@ -93,7 +94,7 @@ up until new memories are refused. Two read-only pieces help:
 - `wiki_lock.py`: a lease file so two unattended writers never work in the vault at the same time
   (`hermes wiki-hint lock acquire|release|status`; the protocol is in the module's docstring).
 
-The audit and the command never write. Repairs are done by a scheduled agent run that follows
+The audit never writes, and the command only records a `keep` or `drop` answer in the plugin's own state. Repairs are done by a scheduled agent run that follows
 [MAINTENANCE.md](MAINTENANCE.md): backup first, move memory detail into wiki pages and leave a
 pointer, fix the index and links, rotate the log, a limit of 15 pages per run, then re-audit and
 log what changed.

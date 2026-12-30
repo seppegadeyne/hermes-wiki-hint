@@ -13,6 +13,7 @@ updates need no reinstall.
 import os
 import re
 import shlex
+import subprocess
 import sys
 
 try:
@@ -34,7 +35,7 @@ SKILLS = ["llm-wiki"]
 PROMPTS = {
     "en": """Weekly upkeep of the llm-wiki at {wiki} and of the Hermes memory files listed in the audit report.
 
-Follow {plugin}/MAINTENANCE.md step by step (read it fully first). The audit report (JSON) is above as script output; if its "attention" list is empty, answer only "Nothing to do." and stop.
+Follow {plugin}/MAINTENANCE.md step by step (read it fully first). The audit report (JSON) is above as script output; if its "attention", "memory_questions" and "memory_drops" are all empty, answer only "Nothing to do." and stop. If there is a script error instead of a report, change nothing at all, report it in one line and stop.
 
 Rules:
 - Headless: ask no questions. Decide within the limits of MAINTENANCE.md; report doubtful cases instead of changing them.
@@ -45,7 +46,7 @@ Rules:
 """,
     "nl": """Wekelijks onderhoud van de llm-wiki op {wiki} en van de Hermes-memorybestanden uit het auditrapport.
 
-Volg {plugin}/MAINTENANCE.md stap voor stap (lees het eerst volledig). Het auditrapport (JSON) staat hierboven als scriptoutput; is "attention" leeg, antwoord dan alleen "Niets te doen." en stop.
+Volg {plugin}/MAINTENANCE.md stap voor stap (lees het eerst volledig). Het auditrapport (JSON) staat hierboven als scriptoutput; zijn "attention", "memory_questions" en "memory_drops" alle drie leeg, antwoord dan alleen "Niets te doen." en stop. Staat er een scriptfout in plaats van een rapport, wijzig dan helemaal niets, meld het in één regel en stop.
 
 Afspraken:
 - Headless: stel geen vragen. Beslis binnen de grenzen van MAINTENANCE.md; meld twijfelgevallen in het verslag in plaats van ze te wijzigen.
@@ -93,12 +94,13 @@ def _cron_mode(home):
     return hit.group(1).strip("\"'") if hit else None
 
 
-def wrapper(flag, wiki, homes, archive_glob):
+def wrapper(flag, home, wiki, homes, archive_glob):
     lines = ["#!/usr/bin/env bash",
              f"# wiki-hint upkeep: {'change monitor' if flag else 'audit report'}. Written by `hermes wiki-hint upkeep install`;",
              "# rerun that command instead of editing this file.",
              f"export WIKI_PATH={shlex.quote(wiki)}",
-             f"export WIKI_HINT_MAINT_HOMES={shlex.quote(','.join(homes))}"]
+             f"export WIKI_HINT_MAINT_HOMES={shlex.quote(','.join(homes))}",
+             f"export WIKI_HINT_UPKEEP_HOLDER={report.holder_name(home)}"]
     if archive_glob:
         lines.append(f"export WIKI_HINT_ARCHIVE_GLOB={shlex.quote(archive_glob)}")
     for name in ("WIKI_HINT_INDEX_LINE_MAX", "WIKI_HINT_PAGE_MAX_LINES", "WIKI_HINT_LOG_MAX_ENTRIES",
@@ -108,7 +110,7 @@ def wrapper(flag, wiki, homes, archive_glob):
     # report.py is stdlib-only: the system python3 does, and survives Hermes updates (Hermes' own
     # interpreter lives under a versioned path). Fall back to the interpreter install ran under.
     lines.append(f"PY=$(command -v python3 || echo {shlex.quote(sys.executable or 'python3')})")
-    lines.append(f"exec \"$PY\" {shlex.quote(os.path.join(PLUGIN_DIR, 'report.py'))} {flag}".rstrip())
+    lines.append(f"exec \"$PY\" {shlex.quote(os.path.join(PLUGIN_DIR, 'report.py'))} {flag or '"$@"'}")
     return "\n".join(lines) + "\n"
 
 
@@ -134,8 +136,8 @@ def plan(args):
                                   ask=ASK_NOTE[lang].format(target=ask_to) if ask_to else "")
     return {
         "home": home, "wiki": wiki, "homes": homes, "schedule": args.schedule or DEFAULT_SCHEDULE,
-        "scripts": {REPORT_SCRIPT: wrapper("", wiki, homes, archive_glob),
-                    MONITOR_SCRIPT: wrapper("--check", wiki, homes, archive_glob)},
+        "scripts": {REPORT_SCRIPT: wrapper("", home, wiki, homes, archive_glob),
+                    MONITOR_SCRIPT: wrapper("--check", home, wiki, homes, archive_glob)},
         "job": {"prompt": prompt, "name": JOB_NAME, "script": REPORT_SCRIPT, "monitor_script": MONITOR_SCRIPT,
                 "skills": list(SKILLS), "deliver": args.deliver or "local", "workdir": wiki},
     }
@@ -198,11 +200,15 @@ def install(args, out=print):
     return 0
 
 
-def finish_run(job_id):
-    """on_session_end of a cron run: when it was the upkeep job, release the vault and renew the baseline."""
+def finish_run(job_id, completed):
+    """on_session_end of a cron run: when it was the upkeep job, end it through its own wrapper, so the
+    vault, the homes and the holder are exactly those the report step used."""
     if any(job["id"] == job_id for job in find_job(_cron())):
-        home = _home()
-        report.finish(maintenance.wiki_path(), [home] if _is_profile(home) else maintenance.hermes_homes())
+        script = os.path.join(_home(), "scripts", REPORT_SCRIPT)
+        done = subprocess.run(["bash", script, "--finish" if completed else "--release"],
+                              capture_output=True, text=True, timeout=60)
+        if done.returncode:
+            raise RuntimeError(f"upkeep end step failed: {done.stderr.strip()[-300:]}")
 
 
 def status(args, out=print):

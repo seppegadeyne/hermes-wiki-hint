@@ -164,6 +164,12 @@ class Secrets(Base):
     def test_ordinary_words_are_no_secret(self):
         self.assertFalse(self.w.looks_secret("task-list on disk-cache, desk-lamp"))
 
+    def test_other_ways_to_write_a_secret(self):
+        for text in ("wachtwoord: abc123", "passwoord=abc123", "password is hunter2", "token abcd1234efgh",
+                     "api-key: abc123", "glpat-abc123", "postgres://user:hunter2@db/x"):
+            self.assertTrue(self.w.looks_secret(text), text)
+        self.assertFalse(self.w.looks_secret("Uses token counting; see https://example.org/a@b"))
+
     def test_looks_secret(self):
         w = self.w
         self.assertTrue(w.looks_secret("-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"))
@@ -186,7 +192,7 @@ class Questions(Base):
 
     def test_ask_limit_and_order(self):
         asked = self.w.ask(self.home, now=T0, limit=2)
-        self.assertEqual([a["n"] for a in asked], [1, 2])
+        self.assertEqual(len({a["id"] for a in asked}), 2)
         self.assertEqual([a["file"] for a in asked], ["MEMORY.md", "MEMORY.md"])
         self.assertEqual(asked[0]["preview"], " ".join(self.entries[0].split())[:60])
 
@@ -203,7 +209,7 @@ class Questions(Base):
     def test_ask_keep_rest_90_days(self):
         asked = self.w.ask(self.home, now=T0, limit=5)
         for a in asked:
-            self.w.answer(self.home, a["n"], "keep", now=T0)
+            self.w.answer(self.home, a["id"], "keep", now=T0)
         self.assertEqual(self.w.ask(self.home, now=T0 + 20 * DAY), [])  # all resting on a keep
         self.assertEqual(len(self.w.ask(self.home, now=T0 + 91 * DAY)), 3)  # rest over
 
@@ -216,17 +222,17 @@ class Questions(Base):
 
     def test_answer_keep_drop_unknown_and_changed(self):
         asked = self.w.ask(self.home, now=T0)
-        result = self.w.answer(self.home, asked[0]["n"], "keep", now=T0)
+        result = self.w.answer(self.home, asked[0]["id"], "keep", now=T0)
         self.assertTrue(result["ok"])
         self.assertEqual(result["file"], "MEMORY.md")
-        self.assertEqual(self.w.answer(self.home, 99, "keep"), {"ok": False,
-                                                               "error": "unknown question number 99"})
+        for unknown in (99, "1", "deadbeef", "../x"):
+            self.assertTrue(self.w.answer(self.home, unknown, "keep")["unknown"])
         # the entry changed since it was asked -> fp gone -> error
         self.write("MEMORY.md", mem_text(self.entries[1:]))
-        self.assertFalse(self.w.answer(self.home, asked[0]["n"], "drop")["ok"])
+        self.assertFalse(self.w.answer(self.home, asked[0]["id"], "drop")["ok"])
 
     def test_pending_drops(self):
-        self.w.answer(self.home, self.w.ask(self.home, now=T0)[0]["n"], "drop", now=T0)
+        self.w.answer(self.home, self.w.ask(self.home, now=T0)[0]["id"], "drop", now=T0)
         drops = self.w.pending_drops(self.home)
         self.assertEqual(len(drops), 1)
         self.assertEqual(drops[0]["file"], "MEMORY.md")
@@ -256,6 +262,25 @@ class Robustness(Base):
         self.write("MEMORY.md", mem_text([]))
         self.assertEqual(self.w.losses(self.home, now=T0 + DAY), [])  # journal line still honoured
 
+    def test_state_with_wrong_types_is_ignored(self):
+        self.write("MEMORY.md", mem_text(["alpha beta gamma"]))
+        self.w.snapshot(self.home, now=T0)
+        good = json.loads(self.state_raw())
+        for field, value in (("words", 3), ("words", [None]), ("chars", "x"), ("fp", None), ("first_seen", "y")):
+            bad = json.loads(json.dumps(good))
+            bad["files"]["MEMORY.md"]["entries"][0][field] = value
+            with open(self.w._state_path(self.home), "w", encoding="utf-8") as f:
+                json.dump(bad, f)
+            self.assertEqual(self.w.losses(self.home), [])
+            self.w.ask(self.home, now=T0)
+            self.w.snapshot(self.home, now=T0)
+
+    def test_entries_without_latin_words_are_watched_too(self):
+        self.write("MEMORY.md", mem_text(["\u5fd8\u308c\u306a\u3044", "\u732b\u304c\u597d\u304d"]))
+        self.w.snapshot(self.home, now=T0)
+        self.write("MEMORY.md", "")
+        self.assertEqual(self.w.losses(self.home)[0]["count"], 2)
+
     def test_no_snapshot_means_no_losses(self):
         self.write("MEMORY.md", mem_text(["an entry"]))
         self.assertEqual(self.w.losses(self.home), [])
@@ -268,8 +293,8 @@ class Robustness(Base):
         self.w.snapshot(self.home, now=T0)
         self.w.losses(self.home, now=T0)
         asked = self.w.ask(self.home, now=T0)
-        self.w.answer(self.home, asked[0]["n"], "keep", now=T0)
-        self.w.answer(self.home, asked[0]["n"], "drop", now=T0 + DAY)
+        self.w.answer(self.home, asked[0]["id"], "keep", now=T0)
+        self.w.answer(self.home, asked[0]["id"], "drop", now=T0 + DAY)
         self.w.pending_drops(self.home)
         self.assertEqual(self.mem_bytes(), before)
 

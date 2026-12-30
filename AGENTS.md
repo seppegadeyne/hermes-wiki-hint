@@ -48,7 +48,7 @@ Rules:
   `post_tool_call` only. `maintenance.py`
   and `/wiki-audit` only read; `test_nothing_is_written` guards that.
   `memory_edit.py` is the upkeep run's write path for memory files (flock on
-  `<file>.lock` like Hermes, exact-text matching, backups); hooks never import it. Repairs
+  `<file>.lock` like Hermes, exact-text matching, backups); the prompt and tool hooks never import it. Repairs
   belong to the scheduled run described in MAINTENANCE.md, not to plugin code.
 - Injection stays short: max 3 index lines, each truncated to 220 chars.
 - Save nudge: every N research calls (default 3; weighted, see
@@ -184,3 +184,10 @@ Rules:
 - IDF ranking and more stopwords (five weeks, 1,755 lines, 11% read): same read rate; a higher threshold
   only trades read lines for shown lines.
 - Page matches for cron jobs from the task text behind the harness preamble: 51 of 810 lines read (6%).
+
+## Upkeep safety (review of 1.11.0)
+
+- Hermes' own memory tool writes no journal, so a "loss" can be a deliberate removal: report, never restore.
+- End a run through its own wrapper (`report.py --finish|--release`), never by recomputing vault or homes in
+  the plugin: install options may differ from the environment, and the lease then stays for 3 hours.
+- Question ids come from the entry's fingerprint; numbers hit the wrong entry across profiles and weeks.
