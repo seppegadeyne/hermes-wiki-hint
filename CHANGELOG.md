@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.12.1 (2026-12-31)
+
+- The upkeep job checks its `llm-wiki` skill: `upkeep install` and the end of every run restore it from the
+  archive or install it when it is missing, `upkeep status` shows it. A skill disabled in `config.yaml` stays off.
+
 ## 1.12.0 (2026-12-31)
 
 Fixes from a security audit of 1.11.1. **Run `hermes wiki-hint upkeep install` again with your own options in

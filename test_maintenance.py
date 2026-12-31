@@ -526,7 +526,8 @@ class CommandLine(Base):
         ctx = Ctx()
         self.plugin.register(ctx)
         script = os.path.join(side, "scripts", upkeep.REPORT_SCRIPT)
-        with mock.patch.object(upkeep, "_cron", lambda: jobs), contextlib.redirect_stdout(io.StringIO()):
+        hermes = FakeHermes(active=False, archived=True)
+        with mock.patch.object(upkeep, "_cron", lambda: jobs), mock.patch.object(upkeep, "_hermes", hermes), contextlib.redirect_stdout(io.StringIO()):
             self.cli("upkeep", "install", "--wiki", vault, "--homes", "all")
             job_id = next(iter(jobs.jobs))
 
@@ -539,10 +540,12 @@ class CommandLine(Base):
 
             self.assertFalse(run(None, completed=True))
             self.assertFalse(run("another", completed=True))
+            hermes.active = False  # archived after the install
             state = os.path.join(self.home, "plugin-data", "wiki-hint", "memory-watch.json")
             self.assertTrue(run(job_id, completed=False, failed=True))
             with open(state, encoding="utf-8") as f:
                 self.assertEqual(json.load(f)["files"], {})  # no new baseline after a failure
+            self.assertTrue(hermes.active)
             self.assertTrue(run(job_id, completed=True, failed=False, interrupted=False))
             with open(state, encoding="utf-8") as f:
                 self.assertEqual(len(json.load(f)["files"]["MEMORY.md"]["entries"]), 2)
@@ -764,6 +767,58 @@ class FakeJobs:
         return self.jobs.pop(job_id, None) is not None
 
 
+class FakeHermes:
+    """Stand-in for the Hermes modules upkeep.ensure_skill() uses."""
+    def __init__(self, active=True, disabled=(), archived=False, installs=True):
+        self.active, self.disabled, self.archived, self.installs, self.calls = active, set(disabled), archived, installs, []
+
+    def __call__(self, module):
+        return self
+
+    def get_disabled_skill_names(self):
+        return self.disabled
+
+    def skill_view(self, name):
+        return json.dumps({"success": self.active})
+
+    def restore_skill(self, name):
+        self.calls.append("restore")
+        self.active = self.active or self.archived
+        return self.archived, "no archive"
+
+    def do_install(self, source, skip_confirm, console, reinstall_existing):
+        self.calls.append(source)
+        self.active = self.installs
+
+    def Console(self, file):
+        return file
+
+
+class SkillOfTheJob(Base):
+    def ensure(self, **kw):
+        upkeep, hermes = load("wiki_hint_skill_under_test", "upkeep.py"), FakeHermes(**kw)
+        upkeep._hermes = hermes
+        return upkeep.ensure_skill(), hermes.calls
+
+    def test_only_a_missing_skill_is_brought_back(self):
+        self.assertEqual(self.ensure(), ("", []))
+        message, calls = self.ensure(active=False, disabled=["llm-wiki"])
+        self.assertIn("disabled", message)
+        self.assertEqual(calls, [])
+        message, calls = self.ensure(active=False, archived=True)
+        self.assertIn("restored", message)
+        self.assertEqual(calls, ["restore"])
+        message, calls = self.ensure(active=False)
+        self.assertIn("installed", message)
+        self.assertEqual(calls, ["restore", "official/research/llm-wiki"])
+        self.assertIn("Warning", self.ensure(active=False, installs=False)[0])
+
+    def test_an_error_never_breaks_the_run(self):
+        upkeep = load("wiki_hint_skill_error_under_test", "upkeep.py")
+        upkeep._hermes = mock.Mock(side_effect=ImportError("gone"))
+        self.assertIn("Warning", upkeep.ensure_skill())
+
+
 class UpkeepInstall(Base):
     def setUp(self):
         super().setUp()
@@ -775,6 +830,7 @@ class UpkeepInstall(Base):
         os.environ.update(HERMES_HOME=self.home, WIKI_PATH=self.wiki)
         self.fake = FakeJobs()
         self.u._cron = lambda: self.fake
+        self.u._hermes = FakeHermes()
         self.out = []
 
     def args(self, **kw):

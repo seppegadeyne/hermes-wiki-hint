@@ -10,6 +10,10 @@ so running it again is safe. The wrappers call ``report.py`` of the installed pl
 updates need no reinstall.
 """
 
+import importlib
+import io
+import json
+import logging
 import os
 import re
 import shlex
@@ -25,12 +29,13 @@ except ImportError:  # loaded by path
     import report
     import wiki_lock
 
+logger = logging.getLogger(__name__)
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 REPORT_SCRIPT = "wiki_upkeep_report.sh"
 MONITOR_SCRIPT = "wiki_upkeep_monitor.sh"
 JOB_NAME = "wiki-hint upkeep (weekly)"
 DEFAULT_SCHEDULE = "30 5 * * 0"   # Sunday 05:30 in the profile's timezone
-SKILLS = ["llm-wiki"]
+SKILL, SKILL_SOURCE = "llm-wiki", "official/research/llm-wiki"
 
 PROMPTS = {
     "en": """Weekly upkeep of the llm-wiki at {wiki} and of the Hermes memory files listed in the audit report.
@@ -144,7 +149,7 @@ def plan(args):
         "scripts": {REPORT_SCRIPT: wrapper("", home, wiki, homes, archive_glob),
                     MONITOR_SCRIPT: wrapper("--check", home, wiki, homes, archive_glob)},
         "job": {"prompt": prompt, "name": JOB_NAME, "script": REPORT_SCRIPT, "monitor_script": MONITOR_SCRIPT,
-                "skills": list(SKILLS), "deliver": args.deliver or "local",
+                "skills": [SKILL], "deliver": args.deliver or "local",
                 # No workdir: Hermes treats a job's workdir as a trusted project, the vault is data.
                 # Explicit None, so that update_job also clears it on an existing job.
                 "workdir": None},
@@ -196,6 +201,8 @@ def install(args, out=print):
     state = "paused" if not job.get("enabled", True) else "active"
     out(f"Upkeep job {job_id} {action} ({state}), schedule '{p['schedule']}', wiki {p['wiki']}")
     out(f"Memory files of: {', '.join(p['homes'])}")
+    if message := ensure_skill():
+        out(message)
     if state == "paused":
         out(f"Start it with: hermes cron resume {job_id}   (try it first with: hermes cron run {job_id})")
     mode = _cron_mode(p["home"])
@@ -208,6 +215,39 @@ def install(args, out=print):
     return 0
 
 
+def _hermes(module):
+    return importlib.import_module(module)
+
+
+def skill_state():
+    """"active", "disabled" (the operator's choice in config.yaml) or "missing" (absent or archived)."""
+    if SKILL in _hermes("agent.skill_utils").get_disabled_skill_names():
+        return "disabled"
+    return "active" if json.loads(_hermes("tools.skills_tool").skill_view(SKILL)).get("success") else "missing"
+
+
+def ensure_skill():
+    """Bring the skill of the job back when it is missing; returns what happened, "" when it was active.
+    Hermes archives skills nobody used for a while, and only spares one once a cron job refers to it."""
+    try:
+        state = skill_state()
+        if state == "active":
+            return ""
+        if state == "disabled":
+            return f"Skill {SKILL} is disabled in config.yaml; left that way, the upkeep then only has MAINTENANCE.md."
+        restored, reason = _hermes("tools.skill_usage").restore_skill(SKILL)
+        if not restored:
+            console = _hermes("rich.console").Console(file=io.StringIO())
+            # reinstall: the folder can be gone while Hermes still has it on record as installed
+            _hermes("hermes_cli.skills_hub").do_install(SKILL_SOURCE, skip_confirm=True, console=console,
+                                                         reinstall_existing=True)
+        if skill_state() == "active":
+            return f"Skill {SKILL} was missing: {'restored from the archive' if restored else 'installed'}."
+    except Exception as exc:  # another Hermes version: the upkeep also works without the skill
+        reason = f"{type(exc).__name__}: {exc}"
+    return f"Warning: skill {SKILL} is missing and could not be added ({reason}). Try: hermes skills install {SKILL_SOURCE}"
+
+
 def finish_run(job_id, completed):
     """on_session_end of a cron run: when it was the upkeep job, end it through its own wrapper, so the
     vault, the homes and the holder are exactly those the report step used."""
@@ -215,6 +255,8 @@ def finish_run(job_id, completed):
         script = os.path.join(_home(), "scripts", REPORT_SCRIPT)
         done = subprocess.run(["bash", script, "--finish" if completed else "--release"],
                               capture_output=True, text=True, timeout=60)
+        if message := ensure_skill():  # for the next run: this one was built before the hook
+            logger.warning("wiki-hint: %s", message)
         if done.returncode:
             raise RuntimeError(f"upkeep end step failed: {done.stderr.strip()[-300:]}")
 
@@ -231,6 +273,8 @@ def status(args, out=print):
         out(f"{job['id']} {state} schedule='{(job.get('schedule') or {}).get('expr', job.get('schedule'))}' "
             f"next={job.get('next_run_at')} last={job.get('last_run_at')} status={job.get('last_status')} "
             f"execution={last.get('status') if isinstance(last, dict) else last}")
+    state = skill_state()
+    out(f"skill {SKILL}: {state}" + (" (upkeep install brings it back)" if state == "missing" else ""))
     return 0
 
 

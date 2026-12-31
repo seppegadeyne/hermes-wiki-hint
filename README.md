@@ -119,7 +119,7 @@ hermes cron resume <job_id>                     # start the weekly schedule
 
 `install` writes two small wrappers into the profile's `scripts/` folder (the audit report for
 the agent, and the short attention list as change monitor, so a week without changes costs no
-agent run) and creates the job: Sunday 05:30, skill `llm-wiki`, no workdir, delivery
+agent run) and creates the job: Sunday 05:30, skill `llm-wiki` (restored or installed when it is missing), no workdir, delivery
 `local`. Running it again updates the same job (it never makes a second one), keeps a pause, and
 picks up new settings. The wrappers call `report.py` of the installed plugin, so
 `hermes plugins update wiki-hint` needs no reinstall (except once when coming from a version before
