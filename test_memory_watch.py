@@ -78,7 +78,7 @@ class LossGuard(Base):
         self.write("MEMORY.md", mem_text(entries))
         self.w.snapshot(self.home, now=T0)
         self.write("MEMORY.md", mem_text(entries[:3]))
-        report = self.w.losses(self.home, now=T0 + DAY)
+        report = self.w.losses(self.home)
         self.assertEqual(len(report), 1)
         self.assertEqual(report[0]["kind"], "entries")
         self.assertEqual(report[0]["count"], 1)
@@ -91,18 +91,18 @@ class LossGuard(Base):
         self.write("MEMORY.md", mem_text([words_a]))
         self.w.snapshot(self.home, now=T0)
         self.write("MEMORY.md", mem_text([words_a + " juliet"]))
-        self.assertEqual(self.w.losses(self.home, now=T0 + DAY), [])
+        self.assertEqual(self.w.losses(self.home), [])
         # merge: one new entry carrying the words of two old ones
         self.write("MEMORY.md", mem_text([words_a, words_b]))
         self.w.snapshot(self.home, now=T0)
         self.write("MEMORY.md", mem_text([words_a + " " + words_b]))
-        self.assertEqual(self.w.losses(self.home, now=T0 + DAY), [])
+        self.assertEqual(self.w.losses(self.home), [])
         # split: two new entries together covering the words of one old one
         self.write("MEMORY.md", mem_text([words_a]))
         self.w.snapshot(self.home, now=T0)
         halves = words_a.split()
         self.write("MEMORY.md", mem_text([" ".join(halves[:4]), " ".join(halves[4:])]))
-        self.assertEqual(self.w.losses(self.home, now=T0 + DAY), [])
+        self.assertEqual(self.w.losses(self.home), [])
 
     def test_journalled_removal_not_reported_but_unjournalled_is(self):
         entries = ["one two three four five six seven eight", "nine ten eleven twelve thirteen fourteen"]
@@ -112,9 +112,9 @@ class LossGuard(Base):
         rec = {"id": 1, "at": T0, "caller": "upkeep", "file": "MEMORY.md",
                "added": [], "replaced": [], "removed": [entries[1]], "reverts": False}
         self.journal([rec])
-        self.assertEqual(self.w.losses(self.home, now=T0 + DAY), [])
+        self.assertEqual(self.w.losses(self.home), [])
         self.journal([])
-        self.assertEqual(self.w.losses(self.home, now=T0 + DAY)[0]["kind"], "entries")
+        self.assertEqual(self.w.losses(self.home)[0]["kind"], "entries")
 
     def test_journal_replaced_old_counts(self):
         entries = ["alpha bravo charlie delta echo foxtrot", "golf hotel india juliet kilo lima"]
@@ -125,7 +125,7 @@ class LossGuard(Base):
                "replaced": [{"old": entries[1], "new": "totally different words here now"}],
                "removed": [], "reverts": False}
         self.journal([rec])
-        self.assertEqual(self.w.losses(self.home, now=T0 + DAY), [])
+        self.assertEqual(self.w.losses(self.home), [])
 
     def test_shrunk_long_entry(self):
         old_words = [f"word{i:02d}xxxxx" for i in range(20)]  # 20 words, 11 chars each -> >= 200 chars
@@ -134,7 +134,7 @@ class LossGuard(Base):
         self.w.snapshot(self.home, now=T0)
         # a new entry with 8 of the 20 words (0.4 coverage) and under half the chars
         self.write("MEMORY.md", mem_text([" ".join(old_words[:8])]))
-        report = self.w.losses(self.home, now=T0 + DAY)
+        report = self.w.losses(self.home)
         self.assertEqual([r["kind"] for r in report], ["shrunk"])
         self.assertEqual(report[0]["count"], 1)
 
@@ -158,11 +158,18 @@ class Secrets(Base):
         self.assertNotIn("password", raw)
         self.assertIn("plain entry stays readable", raw)
         self.write("MEMORY.md", mem_text(["plain entry stays readable"]))
-        report = self.w.losses(self.home, now=T0 + DAY)
+        report = self.w.losses(self.home)
         self.assertEqual(report[0]["lost"], [self.w.HIDDEN])
 
     def test_ordinary_words_are_no_secret(self):
         self.assertFalse(self.w.looks_secret("task-list on disk-cache, desk-lamp"))
+
+    def test_more_providers_and_sentences(self):
+        for text in ("ghs_abc", "xapp-1-abc", "ASIAABCDEFGH", "gsk_abcdefgh12", "hf_abcdefgh12", "npm_abcdefgh12",
+                     "eyJhbGciOi.eyJzdWIi", "password for the router is hunter2", "Wachtwoord van de wifi is geheim1"):
+            self.assertTrue(self.w.looks_secret(text), text)
+        for text in ("hf_home is a folder", "npm_config lives elsewhere", "Prefers short answers; token counts are fine"):
+            self.assertFalse(self.w.looks_secret(text), text)
 
     def test_other_ways_to_write_a_secret(self):
         for text in ("wachtwoord: abc123", "passwoord=abc123", "password is hunter2", "token abcd1234efgh",
@@ -260,7 +267,7 @@ class Robustness(Base):
         self.w.snapshot(self.home, now=T0)  # rebuilds the state over the corrupt file
         self.journal(["{broken", "[1, 2]", json.dumps({"at": T0, "removed": ["some entry here now"]})])
         self.write("MEMORY.md", mem_text([]))
-        self.assertEqual(self.w.losses(self.home, now=T0 + DAY), [])  # journal line still honoured
+        self.assertEqual(self.w.losses(self.home), [])  # journal line still honoured
 
     def test_state_with_wrong_types_is_ignored(self):
         self.write("MEMORY.md", mem_text(["alpha beta gamma"]))
@@ -291,7 +298,7 @@ class Robustness(Base):
         before = self.mem_bytes()
         self.w.snapshot(self.home, now=T0 - 70 * DAY)
         self.w.snapshot(self.home, now=T0)
-        self.w.losses(self.home, now=T0)
+        self.w.losses(self.home)
         asked = self.w.ask(self.home, now=T0)
         self.w.answer(self.home, asked[0]["id"], "keep", now=T0)
         self.w.answer(self.home, asked[0]["id"], "drop", now=T0 + DAY)

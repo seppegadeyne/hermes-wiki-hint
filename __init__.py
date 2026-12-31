@@ -1,7 +1,9 @@
 """wiki-hint - Hermes plugin.
 
-Four hooks (on_session_end: the end of the upkeep cron job; transform_tool_result: after a `gh issue create|comment|close` or `gh pr merge|comment|close`, a one-line note
-to record a durable finding in the wiki with a link to the issue; capped per session) plus:
+Four hooks:
+- on_session_end: the end of the upkeep cron job.
+- transform_tool_result: after a `gh issue create|comment|close` or `gh pr merge|comment|close`, a
+  one-line note to record a durable finding in the wiki with a link to the issue; capped per session.
 - pre_llm_call: injects a short wiki reminder plus the most relevant wiki pages
   (keyword overlap with the user message), and a one-off "save this" nudge
   after a lot of research.
@@ -51,13 +53,15 @@ quarter, since most browser calls are page tests rather than research.
 import importlib
 import json
 import os
+import posixpath
 import re
 import threading
 
 try:
-    from . import hint_settings as settings
+    from . import hint_settings as settings, vault_io
 except ImportError:  # loaded by path (tests, probes) instead of as a plugin package
     import hint_settings as settings
+    import vault_io
 
 WIKI_FALLBACK = os.path.expanduser("~/wiki")
 # Research tools and their weight towards the save nudge. One browser step is usually one of
@@ -68,6 +72,10 @@ MAX_NUDGES_PER_SESSION = 3
 CRON_SESSION_PREFIX = "cron_"  # Hermes cron sessions are named cron_<jobid>_<date>
 MAX_INJECT_MATCHES = 3
 MAX_LINE_CHARS = 220         # truncation length per injected index line
+MAX_INDEX_BYTES = 1024 * 1024  # a larger index.md gives no page suggestions
+MAX_INDEX_LINE_CHARS = 1_000   # matched per index line
+MAX_MATCH_CHARS = 4_000      # of a longer message, only the first and last half of this are matched
+MAX_WORD_PAIRS = 5_000_000   # message words x index words compared for one message, about a second at most
 MIN_WORD_LEN = 3             # shorter (sub)words are noise
 MIN_OVERLAP = 2              # content terms that must overlap
 FUZZY_PREFIX = 5             # common prefix length for fuzzy matching
@@ -85,20 +93,19 @@ GH_WRITE_RE = re.compile(r"\bghw?\s+(?:issue\s+(?:create|comment|close)|pr\s+(?:
 GH_WRITE_TOOLS = {"terminal": "command", "execute_code": "code"}
 DEFAULT_LANG = "en"
 DEFAULT_SKIP_SOURCES = "subagent,tool,oneshot"
-# Folders whose pages are never suggested: written by an unattended plugin from log evidence, so their
-# text is untrusted (hermes-dream writes to this one).
-DEFAULT_EXCLUDE = "queries/dream"
 # Messages the harness writes itself start with one of these tags. Matching their wording
 # against the index only produces noise; a real user message never starts this way.
 # Case-sensitive on purpose: "[System note: ...]" may precede a real user message and is
-# handled by WRAPPER_RE below instead.
+# handled by WRAPPER_SPAN below instead.
 SYSTEM_NOTE_RE = re.compile(r"^\s*\[(?:IMPORTANT|SYSTEM|CONTEXT COMPACTION|ASYNC DELEGATION)\b")
 # Harness wrappers around (or in front of) real user text: a gateway "[System note: ...]" before a
 # resumed message, the steer marker around a mid-turn message, the restated request after a
 # compaction. Their own wording ("user", "system", "next", "tool") matched random pages; the
 # wrapper is removed and only what follows is matched (nothing left: no page suggestions).
-WRAPPER_RE = re.compile(
-    r"\[(?:System note:|/?OUT-OF-BAND USER MESSAGE|STILL IN PROGRESS\b)[^\]]*\]", re.I)
+# Each kind is a pair (opener, closer) and _drop_spans removes the spans: one regex "opener, anything,
+# closer" takes quadratic time on a message that repeats the opener, with the interpreter lock held.
+WRAPPER_SPAN = (re.compile(r"\[(?:System note:|/?OUT-OF-BAND USER MESSAGE|STILL IN PROGRESS\b)", re.I),
+                re.compile(r"\]"))
 # A bare year ("2026") is in the slug of every dated page and in many questions: never a topic.
 YEAR_RE = re.compile(r"^(?:19|20)\d\d$")
 # Hermes prepends a vision model's description of an attached image to the user's text. That
@@ -106,10 +113,10 @@ YEAR_RE = re.compile(r"^(?:19|20)\d\d$")
 # only the user's own words are matched. Full block first (the description may contain "]"),
 # then failure notes, which can carry multi-line exception text but always end in "image_url: ...]".
 # If Hermes changes the format, nothing is stripped (fails open, as before 1.5.0).
-ATTACHMENT_BLOCK_RE = re.compile(
-    r"\[The user (?:attached|sent) an image.*?\]\s*\[(?:If you need a closer look|Examine it)[^\]]*\]",
-    re.S)
-ATTACHMENT_NOTE_RE = re.compile(r"\[The user (?:attached|sent) an image.*?image_url:[^\]\n]*\]", re.S)
+IMAGE_OPENER_RE = re.compile(r"\[The user (?:attached|sent) an image")
+ATTACHMENT_BLOCK_SPAN = (IMAGE_OPENER_RE,
+                         re.compile(r"\]\s*\[(?:If you need a closer look|Examine it)[^\]]*\]"))
+ATTACHMENT_NOTE_SPAN = (IMAGE_OPENER_RE, re.compile(r"image_url:(?:(?!image_url:)[^\]\n])*\]"))
 
 MESSAGES = {
     "en": {
@@ -245,9 +252,22 @@ def _is_system_note(text):
 
 def _strip_attachments(text):
     """Drop harness-written image descriptions and wrappers, keep what the user typed."""
-    text = ATTACHMENT_BLOCK_RE.sub(" ", text or "")
-    text = ATTACHMENT_NOTE_RE.sub(" ", text)
-    return WRAPPER_RE.sub(" ", text)
+    text = text or ""
+    for opener, closer in (ATTACHMENT_BLOCK_SPAN, ATTACHMENT_NOTE_SPAN, WRAPPER_SPAN):
+        text = _drop_spans(text, opener, closer)
+    return text
+
+
+def _drop_spans(text, opener, closer):
+    """Replace every opener...closer span by a space, in linear time."""
+    kept, pos = [], 0
+    while True:
+        start = opener.search(text, pos)
+        end = start and closer.search(text, start.end())
+        if not end:  # no closer after this opener means none after any later one
+            return " ".join(kept + [text[pos:]])
+        kept.append(text[pos:start.start()])
+        pos = end.end()
 
 
 def _extra_stopwords():
@@ -256,11 +276,6 @@ def _extra_stopwords():
     so the document-frequency rule does not see them as generic."""
     raw = settings.env("WIKI_HINT_EXTRA_STOPWORDS")
     return {w.strip().lower() for w in raw.split(",") if w.strip()}
-
-
-def _excluded_folders():
-    raw = settings.env("WIKI_HINT_EXCLUDE", DEFAULT_EXCLUDE)
-    return tuple(p.strip().strip("/") + "/" for p in raw.split(",") if p.strip().strip("/"))
 
 
 def _nudges_in_history(history):
@@ -320,12 +335,10 @@ _quiet_sessions = {}  # session ids of skipped sources (subagents, tool runs), b
 
 
 def _wiki_path():
-    p = os.path.expanduser(settings.env("WIKI_PATH"))
-    if p and os.path.isdir(p):
-        return p
-    if os.path.isdir(WIKI_FALLBACK):
-        return WIKI_FALLBACK
-    return None
+    if not settings.bound():
+        return None
+    p = os.path.expanduser(settings.env("WIKI_PATH")) or WIKI_FALLBACK
+    return p if os.path.isdir(p) else None  # set but missing: no wiki, never another one
 
 
 def _flatten_message(message):
@@ -374,11 +387,8 @@ def _fuzzy_eq(w, v):
         # do not let fragments introduced purely by the hyphen split match
         # loose fragments of another hyphenated slug
         return len(w) >= MIN_SUBSTR_LEN and len(v) >= MIN_SUBSTR_LEN
-    p = os.path.commonprefix([w, v])
-    if p and (p == w or p == v):
-        return True
-    m = min(len(w), len(v))
-    return len(p) >= FUZZY_PREFIX and len(p) >= m - 2
+    k = max(FUZZY_PREFIX, min(len(w), len(v)) - 2)
+    return w[:k] == v[:k]
 
 
 def _overlap(a, b):
@@ -392,10 +402,38 @@ def _overlap(a, b):
     return count
 
 
+def _plain(line):
+    """An index line as inert text. Hermes finds its own control frames as substrings of the stored user turn;
+    all of them need a square bracket or a "---" followed by a space, so neither may come from the wiki."""
+    line = re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", re.sub(r"[\[\]]", "", line))
+    return re.sub(r"-{3,}(?!\S)", "-", line).strip()
+
+
+def _excluded(slug, folders, names):
+    """True for any spelling of a page in an excluded folder: ./x, //, other case, or Obsidian's short links."""
+    path = posixpath.normpath("/" + slug).lstrip("/").lower()
+    return path.startswith(tuple(f.lower() for f in folders)) or path.removesuffix(".md") in names
+
+
+def _excluded_names(wiki, folders):
+    """The short links that reach a page in these folders: "name", "folder/name", ..."""
+    names, root = set(), os.path.realpath(wiki)
+    for folder in folders:
+        top = os.path.join(wiki, folder)
+        if not os.path.realpath(top).startswith(root + os.sep):
+            continue  # a symlink out of the vault: do not walk somebody else's tree
+        for base, _dirs, files in os.walk(top):
+            for page in files:
+                if page.endswith(".md"):
+                    parts = os.path.relpath(os.path.join(base, page[:-3]), wiki).lower().split(os.sep)
+                    names.update("/".join(parts[i:]) for i in range(len(parts)))
+    return names
+
+
 def _index_entries(wiki):
     """Parse index.md into (title, tokens, line) tuples; cached on mtime."""
     idx = os.path.join(wiki, "index.md")
-    excluded = _excluded_folders()
+    excluded = settings.excluded_folders()
     try:
         key = (idx, os.path.getmtime(idx), excluded)
     except OSError:
@@ -403,27 +441,47 @@ def _index_entries(wiki):
     with _lock:
         if _index_cache["key"] == key:
             return _index_cache["entries"]
-        try:
-            # errors="replace": one broken byte must not break the whole hint
-            with open(idx, encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
-        except (OSError, ValueError):
-            return []
-        entries = []
-        for line in lines:
-            m = re.match(r"\s*-\s*\[\[([^\]|#]+)", line)
-            if not m:
-                continue
-            slug = m.group(1).strip()
-            if slug.startswith(excluded):
-                continue
-            title = slug.rsplit("/", 1)[-1].replace("-", " ")
-            # index summaries can be very long; the injection stays short
-            short = line.strip()[:MAX_LINE_CHARS]
-            entries.append((title, _tokenize(slug), _tokenize(line), short))
+    # Read and parse without the lock: every hook of this profile shares it.
+    try:
+        lines = vault_io.read_text(idx, MAX_INDEX_BYTES).split("\n")
+    except (OSError, ValueError):
+        return []
+    names = _excluded_names(wiki, excluded)
+    entries = []
+    for line in lines:
+        line = line[:MAX_INDEX_LINE_CHARS]
+        m = re.match(r"\s*-\s*\[\[([^\]|#]+)", line)
+        if not m:
+            continue
+        slug = m.group(1).strip()
+        if _excluded(slug, excluded, names):
+            continue
+        title = slug.rsplit("/", 1)[-1].replace("-", " ")
+        # index summaries can be very long; the injection stays short
+        entries.append((title, _tokenize(slug), _tokenize(line), _plain(line)[:MAX_LINE_CHARS]))
+    with _lock:
         _index_cache["key"] = key
         _index_cache["entries"] = entries
-        return entries
+    return entries
+
+
+def _match_window(text, size):
+    """Attached file text comes before the user's own words, a pasted text usually after them: keep both ends."""
+    if len(text) <= size:
+        return text
+    half = size // 2
+    return text[:half] + " " + text[-half:]
+
+
+def _query_words(text, entries):
+    """The words of the match window; on a large index the window shrinks until the comparison fits the budget."""
+    limit = max(MIN_OVERLAP, MAX_WORD_PAIRS // max(1, sum(len(tokens) for _, _, tokens, _ in entries)))
+    size = MAX_MATCH_CHARS
+    words = _tokenize(_match_window(text, size))
+    while len(words) > limit:
+        size = size * 3 // 4
+        words = _tokenize(_match_window(text, size))
+    return words
 
 
 def _best_matches(user_message, entries):
@@ -438,7 +496,7 @@ def _best_matches(user_message, entries):
       (A hyphenated compound such as "stop-loss" counts as its parts.)
     - A compound query word ("self-host") does not double-count next to its
       own parts ("self", "host")."""
-    q = _tokenize(user_message or "")
+    q = _query_words(_flatten_message(user_message), entries)
     extra = _extra_stopwords()
     if extra:
         q = {w for w in q if w not in extra and not all(p in extra for p in w.split("-") if p)}
@@ -631,11 +689,23 @@ def _sibling(name):
         return importlib.import_module(name)
 
 
+def _inert(text):
+    """The reply as one code block. A gateway uploads every local path, MEDIA: tag and image tag it finds in a
+    reply outside code, and the report quotes wiki text, memory text and the caller's own argument. Backticks
+    would end the block; image tags are picked up even inside one."""
+    text = re.sub(r"<(?!id>)", "\u2039", text.replace("`", "'").replace("![", "! ["))
+    return f"```\n{text}\n```"
+
+
 def _audit_command(raw_args="", **_kwargs):
+    return _inert(_audit_reply(raw_args))
+
+
+def _audit_reply(raw_args):
     """/wiki-audit: read-only health report of the wiki and this profile's memory files.
 
     ``--all`` adds the other profiles of the install (sizes only, no entry text: the command may run
-    in a chat other people see); ``--json`` returns the raw data for this profile.
+    in a chat other people see), in the root profile only; ``--json`` returns the raw data for this profile.
     ``keep <id>`` / ``drop <id>`` answers a "still true?" question of the last upkeep report. It only records
     the answer: the next upkeep run removes a dropped entry.
     """
@@ -655,7 +725,9 @@ def _audit_command(raw_args="", **_kwargs):
                 if not result.get("unknown"):
                     break
             return f"Not recorded: {result['error']}"
-        homes = m.hermes_homes() if "--all" in args else [m.active_home()]
+        # Names of other profiles are for the root profile only, like the answers above.
+        everything = "--all" in args and not m.is_profile(m.active_home())
+        homes = m.hermes_homes() if everything else [m.active_home()]
         report = m.audit(_wiki_path(), homes)
         if "--json" in args and "--all" not in args:
             return json.dumps(report, ensure_ascii=False, indent=1)[:60_000]
@@ -676,7 +748,8 @@ def register(ctx):
         ctx.register_hook("on_session_end", on_session_end)
     if hasattr(ctx, "register_command"):
         ctx.register_command("wiki-audit", handler=_audit_command,
-                             description="Read-only health report of the wiki and the memory files")
+                             description="Health report of the wiki and the memory files; keep/drop <id> "
+                                         "records an answer that the next upkeep run acts on")
     if hasattr(ctx, "register_cli_command"):
         ctx.register_cli_command(name="wiki-hint", help="wiki-hint tools (upkeep, memory-edit, lock)",
                                  setup_fn=_cli_setup, handler_fn=_cli_handle,

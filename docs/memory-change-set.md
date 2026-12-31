@@ -16,6 +16,7 @@ journal and a targeted revert. Implemented in `memory_edit.py`: `apply_change_se
 | `apply <change-set.json\|->` | apply a change set (`-` reads stdin) |
 | `revert <change-id> [--caller TAG]` | undo one change (default caller `operator`) |
 | `show [--file MEMORY.md\|USER.md]` | entries and sizes, per file, under `files` |
+| `purge --days N` | delete journal records, backups and archived proposals older than N days |
 | `--contract` | the version |
 
 Each prints exactly one JSON object. `--json` is accepted and ignored.
@@ -34,7 +35,8 @@ Each prints exactly one JSON object. `--json` is accepted and ignored.
 
 - `contract_version`, `caller`, `file`, `limit` are required; at least one operation is too.
 - `caller` matches `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$`.
-- `file` is `MEMORY.md` or `USER.md`; `limit` is a positive integer (characters, counted like Hermes).
+- `file` is `MEMORY.md` or `USER.md`; `limit` is a positive integer (characters, counted like Hermes);
+  the limit in the profile's `config.yaml` applies when it is lower.
 - Unknown keys, wrong types and blank texts are `invalid`; nothing is touched.
 - Order: replaces, then removes, then adds. `old` and `remove` texts must match exactly one entry.
 
@@ -52,7 +54,7 @@ Every result has `status` and `contract_version`.
 | `over_limit` | 4 | result longer than `limit` (`error`) |
 
 `applied` adds `change_id`, `chars_before`, `chars_after`, `entries` (count) and `backup` (path of
-the previous version, `null` if there was no file). `unchanged` after a change set has the sizes,
+the previous version, `null` if there was no file; the name is never used again). `unchanged` after a change set has the sizes,
 without `change_id` and `backup`. Only `applied` writes. Emptying a file is a `conflict`.
 
 If the memory file was written but the journal was not, the status is still `applied`, with

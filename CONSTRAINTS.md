@@ -14,7 +14,7 @@ Last reviewed: 2026-12-30
 ## Enforced with numbers
 | Dimension | Rule | Checked by | Runs at |
 |---|---|---|---|
-| Tests | all pass (163 total today) | `for t in test_*.py; do python3 $t; done` | every change |
+| Tests | all pass (196 total today) | `for t in test_*.py; do python3 $t; done` | every change |
 | Plugin validity | doctor passes | `hermes plugins doctor . --ci` | every change |
 
 ## Measured, not yet enforced (ratchets)

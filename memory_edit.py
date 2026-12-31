@@ -85,6 +85,7 @@ def file_lock(path):
 
 
 def atomic_write(path, text):
+    path = os.path.realpath(path)  # a symlinked memory file stays a symlink
     folder = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(prefix=".mem_", dir=folder)
     try:
@@ -102,22 +103,40 @@ def atomic_write(path, text):
 
 
 def _backup(path, today):
+    """Copy to <path>.bak-upkeep-<date>, later ones that day with time and a random part: a name is never
+    used twice, so a path that was returned keeps its text. Pruning spares the first backup of the day."""
     if not os.path.exists(path):
         return None
-    target = f"{path}.bak-upkeep-{today}"
-    n = 1
-    while os.path.exists(target):
-        n += 1
-        target = f"{path}.bak-upkeep-{today}-{n}"
+    first = f"{path}.bak-upkeep-{today}"
+    target = first
+    if os.path.exists(first):
+        target = f"{first}-{time.strftime('%H%M%S')}-{secrets.token_hex(3)}"
     mode = os.stat(path).st_mode & 0o777
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode or 0o600)
     with open(path, "rb") as src, os.fdopen(fd, "wb") as dst:
         dst.write(src.read())
-    olds = sorted(glob.glob(glob.escape(path) + ".bak-upkeep-*"), key=os.path.getmtime)
+    olds = [b for b in _backups(path) if b != first]
     for old in olds[:-KEEP_BACKUPS]:
         with contextlib.suppress(OSError):
             os.unlink(old)
     return target
+
+
+def _backups(path):
+    """Oldest first; the name breaks a tie between two copies within one clock tick."""
+    return sorted(glob.glob(glob.escape(path) + ".bak-upkeep-*"), key=lambda b: (os.stat(b).st_mtime_ns, b))
+
+
+def _limit(path, limit):
+    """The caller's limit, but never above the one the profile is configured with."""
+    folder, name = os.path.split(os.path.abspath(path))
+    if name not in MEMORY_FILES or os.path.basename(folder) != "memories":
+        return limit
+    try:
+        from . import maintenance
+    except ImportError:
+        import maintenance
+    return min(limit, maintenance._memory_limits(os.path.dirname(folder))[name])
 
 
 def _match(entries, text, what):
@@ -177,17 +196,22 @@ def _check(entries, new):
         raise Conflict("refusing to empty the file")
 
 
+def _clean(text):
+    # as it will read back; a delimiter written with other line ends is refused then
+    return str(text).replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
 def _edit(entries, plan):
     """The entries after the plan, plus what really changed between the two lists."""
     slots = [(e, e) for e in entries]  # (text before, text now)
     for item in plan.get("replace") or []:
         i = _match([t for _, t in slots], item["old"], "replace")
-        slots[i] = (slots[i][0], str(item["new"]).strip())
+        slots[i] = (slots[i][0], _clean(item["new"]))
     texts = [t for _, t in slots]
     for i in sorted({_match(texts, text, "remove") for text in plan.get("remove") or []}, reverse=True):
         del slots[i]
     for text in plan.get("add") or []:
-        text = str(text).strip()
+        text = _clean(text)
         if text and text not in [t for _, t in slots]:
             slots.append((None, text))
     new = list(dict.fromkeys(t for _, t in slots if t))
@@ -237,6 +261,7 @@ def apply(path, plan, today=None):
         limit = plan.get("limit")
         if not isinstance(limit, int) or limit <= 0:
             raise ValueError("plan needs a positive integer 'limit' (the profile's limit from the audit)")
+        limit = _limit(path, limit)
         if sizes["chars_after"] > limit:
             raise OverLimit(f"result is {sizes['chars_after']} characters, over the limit {limit}; nothing written")
         if new == entries:
@@ -379,6 +404,30 @@ def _load_change_set(home, source):
     return apply_change_set(home, loaded["change_set"]) if "change_set" in loaded else loaded
 
 
+def purge(home, days):
+    """Delete journal records, backups and archived proposals older than ``days``: they keep text that was
+    removed from memory, also text the operator wanted gone."""
+    before = time.time() - days * 86400
+    deleted = {"journal": 0, "backups": 0, "proposals": 0}
+    old = {"backups": [b for name in MEMORY_FILES for b in _backups(os.path.join(home, "memories", name))],
+           "proposals": glob.glob(os.path.join(glob.escape(home), "plugin-data", "wiki-hint", "memory-queue",
+                                               "[0-9a-f]" * 8 + ".json"))}
+    for kind, paths in old.items():
+        for path in paths:
+            if os.stat(path).st_mtime < before:
+                os.unlink(path)
+                deleted[kind] += 1
+    path = journal_path(home)
+    if os.path.exists(path):
+        with file_lock(path):
+            records = read_journal(home)
+            keep = [r for r in records if isinstance(r.get("at"), (int, float)) and r["at"] >= before]
+            deleted["journal"] = len(records) - len(keep)
+            if deleted["journal"]:
+                atomic_write(path, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in keep))
+    return {"changed": any(deleted.values()), "deleted": deleted}
+
+
 def contract_main(argv, home):
     """The versioned command line: one JSON object on stdout, exit code from its status."""
     args = [a for a in argv if a != "--json"]
@@ -392,9 +441,11 @@ def contract_main(argv, home):
         result = revert_change(home, rest[0], rest[2] if len(rest) == 3 else "operator")
     elif command == "show" and (not rest or len(rest) == 2 and rest[0] == "--file" and rest[1] in MEMORY_FILES):
         result = _outcome(lambda: _show(home, rest[1:] or MEMORY_FILES))
+    elif command == "purge" and len(rest) == 2 and rest[0] == "--days" and re.fullmatch(r"\d{1,5}", rest[1]):
+        result = _outcome(lambda: purge(home, int(rest[1])))
     else:
         result = _result("invalid", error="usage: apply <change-set.json|-> | revert <change-id> [--caller TAG]"
-                                          " | show [--file MEMORY.md|USER.md] | --contract")
+                                          " | show [--file MEMORY.md|USER.md] | purge --days N | --contract")
     print(json.dumps(result))
     return EXIT_CODES[result["status"]]
 

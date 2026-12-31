@@ -3,7 +3,8 @@
 Hermes lets its background review add memories, but stages every edit or removal it proposes for the
 operator. The upkeep run goes through that queue (MAINTENANCE.md): it applies what loses nothing through
 memory_edit.py, saves facts from proposals that can no longer be applied, and asks the operator about the
-rest. This module lists the queue and closes proposals; it never touches MEMORY.md or USER.md.
+rest. Writes that are only here because the operator turned on memory.write_approval wait for his own answer:
+they are counted, never listed or closed. This module lists the queue and closes proposals; it never touches MEMORY.md or USER.md.
 
     python3 memory_queue.py show  --home DIR [--limit N]                  oldest first (JSON)
     python3 memory_queue.py close --home DIR ID --outcome WHAT --note TEXT
@@ -18,6 +19,7 @@ Exit codes: 0 done, 1 refused (reason in "error"), 2 usage.
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -54,7 +56,9 @@ def _load(path):
     try:
         with open(path, encoding="utf-8-sig") as f:
             data = json.load(f)
-    except (OSError, ValueError):
+        # half an emoji from a model's bad escape cannot be printed or stored
+        data = json.loads(json.dumps(data, ensure_ascii=False).encode("utf-8", "replace"))
+    except (OSError, ValueError, RecursionError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -64,23 +68,39 @@ def _asked(home):
             if isinstance(a, dict) and isinstance(a.get("at"), (int, float))}
 
 
-def records(home):
-    """The readable proposals, oldest first; anything malformed is left where it is."""
+def _held(record):
+    """True for a write that only memory.write_approval put here: it waits for the operator. Without that
+    setting Hermes stages nothing but edits and removals of its background review."""
+    ops = _operations(record["payload"])
+    return record.get("origin") != "background_review" or bool(ops) and all(op.get("action") == "add" for op in ops)
+
+
+def _scan(home):
+    """(proposals oldest first, ids held for the operator, ids that cannot be read)."""
     try:
-        names = os.listdir(os.path.join(home, "pending", "memory"))
+        names = sorted(os.listdir(os.path.join(home, "pending", "memory")))
     except OSError:
-        return []
-    out = []
+        return [], [], []
+    out, held, unreadable = [], [], []
     for name in names:
         pid = name[:-5]
         if not name.endswith(".json") or not ID_RE.fullmatch(pid):
             continue
-        record = _load(_pending_path(home, pid))
-        if record and record.get("id") == pid and isinstance(record.get("payload"), dict) \
-                and record["payload"].get("target") in TARGETS:
-            created = record.get("created_at")
-            out.append((created if isinstance(created, (int, float)) else 0, pid, record["payload"]))
-    return sorted(out, key=lambda r: r[:2])
+        record = _load(_pending_path(home, pid)) or {}
+        payload, created = record.get("payload"), record.get("created_at", 0)
+        if record.get("id") != pid or not isinstance(payload, dict) or not isinstance(payload.get("target"), str) \
+                or payload["target"] not in TARGETS or type(created) not in (int, float) or not math.isfinite(created):
+            unreadable.append(pid)
+        elif _held(record):
+            held.append(pid)
+        else:
+            out.append((created, pid, payload))
+    return sorted(out, key=lambda r: r[:2]), held, unreadable
+
+
+def records(home):
+    """The proposals this run may handle, oldest first; anything malformed is left where it is."""
+    return _scan(home)[0]
 
 
 def _operations(payload):
@@ -101,7 +121,8 @@ def _describe(payload, entries):
                 hits = [e for e in entries if isinstance(old, str) and old and old in e]
             if len(hits) != 1:
                 state = "stale"
-            item.update(old=old, entry=hits[0] if len(hits) == 1 else entry)
+            # Hermes itself only approves an edit that is pinned to a full entry
+            item.update(old=old, entry=hits[0] if len(hits) == 1 else entry, pinned=isinstance(entry, str) and bool(entry))
         out.append(item)
     return (state if out else "stale"), out
 
@@ -110,14 +131,21 @@ def show(home, limit=None, now=None):
     now = time.time() if now is None else now
     asked, rows = _asked(home), []
     entries = {t: memory_watch._read_entries(home, name) for t, name in TARGETS.items()}
-    for created, pid, payload in records(home):
+    proposals, held, unreadable = _scan(home)
+    for created, pid, payload in proposals:
         if pid in asked:
             continue
         state, ops = _describe(payload, entries[payload["target"]])
         rows.append({"id": pid, "file": TARGETS[payload["target"]], "days": int((now - created) / DAY),
                      "state": state, "operations": ops})
-    return {"to_handle": len(rows), "waiting_for_operator": sum(1 for _, pid, _ in records(home) if pid in asked),
+    return {"to_handle": len(rows), "waiting_for_operator": sum(1 for _, pid, _ in proposals if pid in asked),
+            "held_for_operator": len(held), "unreadable": unreadable,
             "proposals": rows[:limit]}
+
+
+def _rows(home):
+    entries = {t: memory_watch._read_entries(home, name) for t, name in TARGETS.items()}
+    return [(pid, _describe(payload, entries[payload["target"]])[0]) for _, pid, payload in records(home)]
 
 
 def fingerprint(home):
@@ -130,6 +158,16 @@ def fingerprint(home):
 def close(home, pid, outcome, note, now=None):
     if not ID_RE.fullmatch(pid) or outcome not in OUTCOMES or not note.strip():
         return {"ok": False, "error": f"need a proposal id, an outcome ({', '.join(OUTCOMES)}) and a note"}
+    record = _load(_pending_path(home, pid))
+    if record is None and os.path.exists(_pending_path(home, pid)):
+        return {"ok": False, "error": "unreadable: leave the file for the operator"}
+    if record and isinstance(record.get("payload"), dict):
+        if _held(record):
+            return {"ok": False, "error": "held by memory.write_approval: only the operator answers this one"}
+        if pid in _asked(home) and outcome != "expired":
+            row = next((r for r in _rows(home) if r[0] == pid), None)
+            if row and row[1] == "applies":
+                return {"ok": False, "error": "the operator was asked about this one: wait for the answer"}
     folder = _folder(home)
     os.makedirs(folder, mode=0o700, exist_ok=True)
     target = os.path.join(folder, pid + ".json")
@@ -151,6 +189,8 @@ def ask(home, pid, question, now=None):
         return {"ok": False, "error": f"no open proposal {pid}"}
     if row["state"] == "stale":
         return {"ok": False, "error": "its entry is gone, so it cannot be approved any more: save the fact or close it"}
+    if any(op["action"] != "add" and not op["pinned"] for op in row["operations"]):
+        return {"ok": False, "error": "Hermes refuses to approve it (no pinned entry): decide it yourself or leave it"}
     if not question.strip():
         return {"ok": False, "error": "question is empty"}
     os.makedirs(_folder(home), mode=0o700, exist_ok=True)
@@ -161,7 +201,7 @@ def ask(home, pid, question, now=None):
             return {"ok": False, "error": f"already {MAX_QUESTIONS} questions this week: leave it for the next run"}
         asked[pid] = {"at": now, "question": question.strip()}
         memory_edit.atomic_write(_asked_path(home), json.dumps(asked, ensure_ascii=False, indent=1))
-    return {"ok": True, "id": pid, "answer_with": [f"/memory approve {pid}", f"/memory reject {pid}"]}
+    return {"ok": True, "id": pid, "file": row["file"], "operations": row["operations"], "answer_with": [f"/memory approve {pid}", f"/memory reject {pid}"]}
 
 
 def expire(home, now=None):

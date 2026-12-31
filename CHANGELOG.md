@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.12.0 (2026-12-31)
+
+Fixes from a security audit of 1.11.1. **Run `hermes wiki-hint upkeep install` again with your own options in
+every profile with an upkeep job, also a paused one**: a plugin update does not change an existing job (#13).
+
+- `/wiki-audit` replies are one inert code block (#12); `--all` works in the root profile only (#27).
+- The upkeep job no longer has the vault as workdir (#13).
+- Matching has a fixed budget: harness notes are removed in linear time, long messages are matched on their
+  first and last part (#14).
+- `upkeep.py` compiles on Python 3.11 again (#15).
+- Vault files are read only when they are regular files within a size limit, and outside the shared lock (#16).
+- A phrase in a page can no longer make Hermes refuse the upkeep, and a run that did not finish is tried
+  again (#17).
+- The loss guard gets a new baseline only after a report that came out (#18).
+- Memory writes held by `memory.write_approval` are left to the operator (#19).
+- `WIKI_PATH` set but missing: no wiki, instead of `~/wiki` (#20).
+- Index lines are injected as plain text (#21).
+- One bad queue record no longer blocks the others (#22). Backups have unique names, and
+  `memory-edit purge --days N` deletes old history (#23). Wider secret screen (#24). Every spelling of an
+  excluded folder is recognized (#25). Lease time and guard wait are bounded (#26). MIT text in LICENSE (#28).
+
 ## 1.11.1 (2026-12-30)
 
 - Audit: a raw/ hash that includes the newline after the closing `---` is no longer reported as drift; the

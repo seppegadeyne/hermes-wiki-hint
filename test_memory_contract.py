@@ -97,6 +97,48 @@ class Contract(unittest.TestCase):
         self.assertEqual(self.revert(result["change_id"])["status"], "applied")
         self.assertEqual(self.entries(), ["beta", "alpha"])
 
+    def test_the_configured_limit_wins_over_a_higher_one(self):
+        with open(os.path.join(self.home, "config.yaml"), "w", encoding="utf-8") as f:
+            f.write("memory:\n  memory_char_limit: 60\n")
+        self.assertEqual(self.change(add=["x" * 70], limit=10_000)["status"], "over_limit")
+
+    def test_backups_are_never_overwritten_in_place(self):
+        first = self.change(add=["n0"])["backup"]
+        with open(first, encoding="utf-8") as f:
+            original = f.read()
+        paths = [self.change(add=[f"n{i}"])["backup"] for i in range(1, 8)]
+        self.assertEqual(len({first, *paths}), 8)
+        with open(first, encoding="utf-8") as f:
+            self.assertEqual(f.read(), original)
+        self.assertTrue(all(os.path.exists(p) for p in paths[-4:]))
+        self.assertFalse(os.path.exists(paths[0]))
+
+    def test_a_symlinked_memory_file_stays_a_symlink(self):
+        real = os.path.join(self.home, "real.md")
+        os.replace(self.path, real)
+        os.symlink(real, self.path)
+        self.assertEqual(self.change(add=["via link"])["status"], "applied")
+        self.assertTrue(os.path.islink(self.path))
+        with open(real, encoding="utf-8") as f:
+            self.assertIn("via link", f.read())
+
+    def test_a_crlf_delimiter_is_refused(self):
+        for text in ("a\r\n§\r\nb", "a\r§\rb"):
+            self.assertEqual(self.change(add=[text])["status"], "invalid")
+
+    def test_purge_deletes_old_history_only(self):
+        backup = self.change(add=["n1"])["backup"]
+        folder = os.path.join(self.home, "plugin-data", "wiki-hint", "memory-queue")
+        os.makedirs(folder)
+        for name in ("0123abcd.json", "asked.json"):
+            with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+                f.write("{}")
+        self.assertEqual(m.purge(self.home, 1)["deleted"], {"journal": 0, "backups": 0, "proposals": 0})
+        self.assertEqual(m.purge(self.home, -1)["deleted"], {"journal": 1, "backups": 1, "proposals": 1})
+        self.assertFalse(os.path.exists(backup))
+        self.assertEqual(os.listdir(folder), ["asked.json"])
+        self.assertEqual(m.read_journal(self.home), [])
+
     def test_unchanged_and_over_limit_write_nothing(self):
         self.assertEqual(self.change(add=["alpha"])["status"], "unchanged")
         self.assertEqual(self.change(add=["x" * 50], limit=20)["status"], "over_limit")

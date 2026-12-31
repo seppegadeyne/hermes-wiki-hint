@@ -19,6 +19,7 @@ state file is an empty state, never fatal) and offers:
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -34,17 +35,23 @@ FILES = ("MEMORY.md", "USER.md")
 ASK_AGE_DAYS = 60
 ASK_COOLDOWN_DAYS = 14
 KEEP_REST_DAYS = 90
+MAX_RUNS = 8                 # records of started upkeep jobs kept per home
 LOSS_SHARE = 0.25
 REWORD_SHARE = 0.6
 DAY = 86400
 ID_CHARS = 8
 HIDDEN = "(hidden: looks like a secret)"
 
-PREFIX_SECRET_RE = re.compile(r"\b(?:sk-|ghp_|gho_|github_pat_|xox[bp]-|glpat-|AKIA|AIza)\w")  # not "task-", "disk-"
+PREFIX_SECRET_RE = re.compile(
+    r"\b(?:sk-|gh[oprsu]_|github_pat_|xox[abeprs]-|xapp-|glpat-|AKIA|ASIA|AIza)\w"  # not "task-", "disk-"
+    r"|\b(?:gsk|hf|npm)_\w{8}|\beyJ[\w-]{5,}\.eyJ")
 PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 LABEL_SECRET_RE = re.compile(
     r"(?i)\b(?:password|passwd|passphrase|wachtwoord|passwoord|pincode|secret|token|api[-_ ]?key|credentials?)\b"
     r"(?:\s*[:=]\s*\S{3,}|\s+(?:is|was)\s+\S{3,}|\s+(?=\S*\d)\S{8,})")
+SENTENCE_SECRET_RE = re.compile(  # "the password for the router is hunter2"
+    r"(?i)\b(?:password|passphrase|wachtwoord|passwoord|pincode|token|api[-_ ]?key)\s+(?:for|of|to|voor|van|op)\s+"
+    r"(?:\S+\s+){1,4}?(?:is|was)\s+\S{3,}")
 URL_SECRET_RE = re.compile(r"://[^\s/:@]*:[^\s/@]+@")
 LONG_RUN_RE = re.compile(r"[A-Za-z0-9+/_-]{32,}")
 
@@ -52,7 +59,7 @@ LONG_RUN_RE = re.compile(r"[A-Za-z0-9+/_-]{32,}")
 def looks_secret(text):
     """True when the text carries a credential, so nothing readable of it may be stored."""
     if PRIVATE_KEY_RE.search(text) or LABEL_SECRET_RE.search(text) or PREFIX_SECRET_RE.search(text) \
-            or URL_SECRET_RE.search(text):
+            or SENTENCE_SECRET_RE.search(text) or URL_SECRET_RE.search(text):
         return True
     for match in LONG_RUN_RE.finditer(text):
         run = match.group(0)
@@ -74,7 +81,7 @@ def _journal_path(home):
 
 
 def _empty_state():
-    return {"version": 1, "files": {}, "questions": {}, "asked": []}
+    return {"version": 1, "files": {}, "questions": {}, "asked": [], "runs": {}}
 
 
 def _is_entry(e):
@@ -83,27 +90,37 @@ def _is_entry(e):
             and isinstance(e.get("first_seen"), (int, float)) and isinstance(e.get("preview"), (str, type(None))))
 
 
+def _files(data):
+    out = {}
+    for name, rec in data.items() if isinstance(data, dict) else ():
+        if isinstance(rec, dict) and isinstance(rec.get("entries"), list):
+            at = rec.get("at")
+            out[name] = {"at": at if isinstance(at, (int, float)) else 0,
+                         "entries": [e for e in rec["entries"] if _is_entry(e)]}
+    return out
+
+
 def _load_state(home):
+    state = _empty_state()
     try:
         with open(_state_path(home), encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, ValueError):
-        return _empty_state()
-    state = _empty_state()
+    except (OSError, ValueError, RecursionError):
+        return state
     if not isinstance(data, dict):
         return state
-    files = data.get("files")
-    for name, rec in files.items() if isinstance(files, dict) else ():
-        if isinstance(rec, dict) and isinstance(rec.get("entries"), list):
-            at = rec.get("at")
-            state["files"][name] = {"at": at if isinstance(at, (int, float)) else 0,
-                                    "entries": [e for e in rec["entries"] if _is_entry(e)]}
+    state["files"] = _files(data.get("files"))
     questions = data.get("questions")
     if isinstance(questions, dict):
         state["questions"] = {k: v for k, v in questions.items() if isinstance(v, dict)}
     asked = data.get("asked")
     if isinstance(asked, list):
         state["asked"] = [fp for fp in asked if isinstance(fp, str)]
+    runs = data.get("runs")
+    for holder, run in runs.items() if isinstance(runs, dict) else ():
+        if isinstance(run, dict) and type(run.get("started")) in (int, float) and math.isfinite(run["started"]):
+            state["runs"][holder] = {"started": run["started"], "reported": run.get("reported") is True,
+                                     "files": _files(run.get("files"))}
     return state
 
 
@@ -165,75 +182,135 @@ def _expected_gone(home, since):
     return fps
 
 
+def _records(home, name, previous, now):
+    """State records of the current entries; a rewording keeps the first_seen of the entry it rewords."""
+    prev = {r["fp"]: r for r in previous}
+    recs = []
+    for text in _read_entries(home, name):
+        fp, words = _fp(text), _word_hashes(text)
+        if fp in prev:
+            first_seen = prev[fp]["first_seen"]
+        else:
+            first_seen = min((p["first_seen"] for p in prev.values() if p["words"]
+                              and len(set(p["words"]) & set(words)) / len(p["words"]) >= REWORD_SHARE), default=now)
+        recs.append({"fp": fp, "chars": len(text), "words": words, "preview": _preview(text), "first_seen": first_seen})
+    return recs
+
+
+def _current(home, state, now):
+    return {name: {"at": now, "entries": _records(home, name, state["files"].get(name, {}).get("entries", []), now)}
+            for name in FILES}
+
+
+def _set_baseline(state, files):
+    """New baseline; questions about entries that are gone go too."""
+    state["files"] = files
+    alive = {r["fp"] for rec in files.values() for r in rec["entries"]}
+    state["questions"] = {fp: q for fp, q in state["questions"].items() if fp in alive}
+
+
 def snapshot(home, now=None):
-    """Store the current entries; first_seen survives rewordings, questions of gone entries go."""
+    """Make the current entries the baseline (outside an upkeep run)."""
     now = _now(now)
     _ensure_folder(home)
     with memory_edit.file_lock(_state_path(home)):
         state = _load_state(home)
-        for name in FILES:
-            prev = {r.get("fp"): r for r in state["files"].get(name, {}).get("entries", [])}
-            recs = []
-            for text in _read_entries(home, name):
-                fp, words = _fp(text), _word_hashes(text)
-                if fp in prev:
-                    first_seen = prev[fp].get("first_seen", now)
-                else:
-                    # a rewording keeps the age of the entry it rewords
-                    older = [p.get("first_seen", now) for p in prev.values()
-                             if isinstance(p.get("words"), list) and p["words"]
-                             and len(set(p["words"]) & set(words)) / len(p["words"]) >= REWORD_SHARE]
-                    first_seen = min(older, default=now)
-                recs.append({"fp": _fp(text), "chars": len(text), "words": words,
-                             "preview": _preview(text), "first_seen": first_seen})
-            state["files"][name] = {"at": now, "entries": recs}
-        alive = {r["fp"] for rec in state["files"].values() for r in rec["entries"]}
-        state["questions"] = {fp: q for fp, q in state["questions"].items() if fp in alive}
+        _set_baseline(state, _current(home, state, now))
         _save_state(home, state)
 
 
-def losses(home, now=None):
-    """Entries lost or shrunk since the snapshot, read-only; [] without a snapshot."""
+def begin_run(home, holder, now=None):
+    """Start of the report step of the upkeep job ``holder`` (two jobs can cover the same home): note the time
+    and the entries this run is going to report on. It replaces what an earlier run of that job left, so a
+    report step that fails afterwards leaves nothing to promote."""
+    now = _now(now)
+    _ensure_folder(home)
+    with memory_edit.file_lock(_state_path(home)):
+        state = _load_state(home)
+        state["runs"][holder] = {"started": now, "reported": False, "files": _current(home, state, now)}
+        for old in sorted(state["runs"], key=lambda h: state["runs"][h]["started"])[:-MAX_RUNS]:
+            del state["runs"][old]
+        _save_state(home, state)
+
+
+def report_done(home, holder):
+    with memory_edit.file_lock(_state_path(home)):
+        state = _load_state(home)
+        if holder in state["runs"]:
+            state["runs"][holder]["reported"] = True
+            _save_state(home, state)
+
+
+def finish_run(home, holder, now=None):
+    """End of a completed run. Only when its report came out: the current entries become the baseline, plus
+    those that vanished without a record since the report, so that the next report names them."""
+    now = _now(now)
+    if not unfinished(home, holder):
+        return
+    with memory_edit.file_lock(_state_path(home)):
+        state = _load_state(home)
+        run = state["runs"].get(holder)
+        if not run or not run["reported"]:
+            return
+        files = {}
+        for name in FILES:
+            seen = run["files"].get(name, {"at": now, "entries": []})
+            files[name] = {"at": now, "entries": _records(home, name, seen["entries"], now)
+                           + [r for part in _missing(home, name, seen) for r in part]}
+        _set_baseline(state, files)
+        del state["runs"][holder]
+        _save_state(home, state)
+
+
+def unfinished(home, holder):
+    """Start time of a run of this job that did not complete, or None."""
+    return _load_state(home)["runs"].get(holder, {}).get("started")
+
+
+def _missing(home, name, baseline):
+    """(gone, shrunk): records of ``baseline`` that the current file no longer accounts for."""
+    old = baseline["entries"]
+    cur = [(t, _fp(t), set(_word_hashes(t))) for t in _read_entries(home, name)]
+    cur_fps = {fp for _, fp, _ in cur}
+    old_fps = {r["fp"] for r in old}
+    expected = _expected_gone(home, baseline["at"])
+    # entries new since the baseline can be the successors of reworded/merged/split entries
+    new_words = set().union(*(w for _, fp, w in cur if fp not in old_fps))
+    gone, shrunk = [], []
+    for r in old:
+        if r["fp"] in cur_fps or r["fp"] in expected:
+            continue  # still there, or the journal says it was removed on purpose
+        if not r["words"]:  # nothing to recognise a rewording by (an entry in another script)
+            gone.append(r)
+            continue
+        words = set(r["words"])
+        if any(len(words & (new_words | w)) / len(words) >= REWORD_SHARE for _, _, w in cur):
+            continue  # reworded, merged or split into current entries
+        succ = [(len(words & w) / len(words), t) for t, fp, w in cur
+                if fp not in old_fps and w and len(words & w) / len(words) >= 0.3]
+        # a new entry covers its words but holds less than half its length
+        half = r["chars"] >= 200 and succ and len(max(succ)[1]) < r["chars"] / 2
+        (shrunk if half else gone).append(r)
+    return gone, shrunk
+
+
+def losses(home):
+    """Entries lost or shrunk since the baseline, read-only; [] without a baseline."""
     state = _load_state(home)
     out = []
     for name in FILES:
-        old = state["files"].get(name, {}).get("entries", [])
-        if not old:
+        baseline = state["files"].get(name)
+        if not baseline or not baseline["entries"]:
             continue
-        cur = [(t, _fp(t), set(_word_hashes(t))) for t in _read_entries(home, name)]
-        cur_fps = {fp for _, fp, _ in cur}
-        old_fps = {r.get("fp") for r in old}
-        gone = _expected_gone(home, state["files"][name].get("at", 0))
-        # entries new since the snapshot can be the successors of reworded/merged/split entries
-        new_words = set()
-        for fp, words in ((fp, w) for _, fp, w in cur if fp not in old_fps):
-            new_words |= words
-        unaccounted, shrunk = [], []
-        for r in old:
-            fp = r.get("fp")
-            if fp in cur_fps or fp in gone:
-                continue  # still there, or the journal says it was removed on purpose
-            if not r["words"]:  # nothing to recognise a rewording by (an entry in another script)
-                unaccounted.append(r)
-                continue
-            words = set(r["words"])
-            if any(len(words & (new_words | w)) / len(words) >= REWORD_SHARE for _, _, w in cur):
-                continue  # reworded, merged or split into current entries
-            succ = [(len(words & w) / len(words), t) for t, f2, w in cur
-                    if f2 not in old_fps and w and len(words & w) / len(words) >= 0.3]
-            if r.get("chars", 0) >= 200 and succ and len(max(succ)[1]) < r.get("chars", 0) / 2:
-                shrunk.append(r)  # a new entry covers its words but holds less than half its length
-                continue
-            unaccounted.append(r)
-        if unaccounted:
-            old_chars = sum(r.get("chars", 0) for r in old)
-            lost_chars = sum(r.get("chars", 0) for r in unaccounted)
-            if len(unaccounted) >= LOSS_SHARE * len(old) or lost_chars >= LOSS_SHARE * old_chars:
-                out.append({"file": name, "kind": "entries", "count": len(unaccounted),
-                            "lost": [r.get("preview") or HIDDEN for r in unaccounted]})
+        gone, shrunk = _missing(home, name, baseline)
+        old = baseline["entries"]
+        if gone and (len(gone) >= LOSS_SHARE * len(old)
+                     or sum(r["chars"] for r in gone) >= LOSS_SHARE * sum(r["chars"] for r in old)):
+            out.append({"file": name, "kind": "entries", "count": len(gone),
+                        "lost": [r["preview"] or HIDDEN for r in gone]})
         if shrunk:
             out.append({"file": name, "kind": "shrunk", "count": len(shrunk),
-                        "lost": [r.get("preview") or HIDDEN for r in shrunk]})
+                        "lost": [r["preview"] or HIDDEN for r in shrunk]})
     return out
 
 
@@ -291,7 +368,8 @@ def answer(home, qid, verdict, now=None):
     now = _now(now)
     if verdict not in ("keep", "drop"):
         return {"ok": False, "error": "verdict must be 'keep' or 'drop'"}
-    unknown = {"ok": False, "unknown": True, "error": f"unknown question {qid}"}
+    # The id is not repeated: it is the caller's own text and the reply can go to a chat platform.
+    unknown = {"ok": False, "unknown": True, "error": "unknown question id"}
     if not re.fullmatch(rf"[0-9a-f]{{{ID_CHARS}}}", str(qid)) or not os.path.exists(_state_path(home)):
         return unknown
     with memory_edit.file_lock(_state_path(home)):

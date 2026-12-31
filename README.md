@@ -78,10 +78,12 @@ up until new memories are refused. Two read-only pieces help:
   paths that no longer exist, `SOUL.md` size). `--json` for the data, `--attention` for a short
   stable list (good for change detection).
 - `/wiki-audit` (slash command): the same report inside a session, for this profile's memory
-  files; `/wiki-audit --all` adds the other profiles (sizes only, no entry text).
+  files; in the root profile `/wiki-audit --all` adds the other profiles (sizes only, no entry text).
+  The reply, also `--json`, is one code block, so that a chat platform shows it as text only. On a chat other
+  people can use, set an admin list: `keep` and `drop` decide about memory entries.
 - `memory_edit.py`: the only way the upkeep run edits `MEMORY.md` / `USER.md`. It takes Hermes'
   own file lock, matches entries by exact text (entries a live session adds meanwhile survive),
-  keeps the 4 newest backups and writes atomically. Other plugins use it through
+  keeps the 4 newest backups (and the first of the day) and writes atomically. Other plugins use it through
   `hermes wiki-hint memory-edit` ([contract](docs/memory-change-set.md)).
 - `memory_watch.py`: remembers (hashed) what the memory files looked like after the last upkeep. The
   report names entries that disappeared without a recorded change, and asks about a few old ones:
@@ -91,6 +93,11 @@ up until new memories are refused. Two read-only pieces help:
   approval. The upkeep run goes through that queue: it applies what loses nothing, saves facts from
   proposals that can no longer be applied, and asks you about the rest (at most 3 questions a week;
   no answer in 30 days = memory stays as it is). Closed proposals are archived, not deleted.
+  Writes held by `memory.write_approval` stay with you.
+- Text you remove from memory stays readable for a while: in up to 200 journal records, the backups next to
+  the memory files and the archived proposals. `hermes wiki-hint memory-edit purge --days 30` deletes what is
+  older (`--days 0`: all of it). Run it right after an upkeep: the loss guard uses the journal to tell a
+  removal from a loss, and its own 60-character previews are only renewed by a completed upkeep.
 - `wiki_lock.py`: a lease file so two unattended writers never work in the vault at the same time
   (`hermes wiki-hint lock acquire|release|status`; the protocol is in the module's docstring).
 
@@ -112,11 +119,11 @@ hermes cron resume <job_id>                     # start the weekly schedule
 
 `install` writes two small wrappers into the profile's `scripts/` folder (the audit report for
 the agent, and the short attention list as change monitor, so a week without changes costs no
-agent run) and creates the job: Sunday 05:30, skill `llm-wiki`, workdir = the vault, delivery
+agent run) and creates the job: Sunday 05:30, skill `llm-wiki`, no workdir, delivery
 `local`. Running it again updates the same job (it never makes a second one), keeps a pause, and
 picks up new settings. The wrappers call `report.py` of the installed plugin, so
 `hermes plugins update wiki-hint` needs no reinstall (except once when coming from a version before
-1.11.0, whose wrappers call `maintenance.py` and so take no lock and ask no questions).
+1.12.0: those jobs have the vault as workdir, see the changelog; repeat your own options).
 
 | Option | Default |
 | --- | --- |
@@ -145,9 +152,10 @@ hermes plugins update wiki-hint   # pull it
 Already have a self-cloned copy in `~/.hermes/plugins/wiki-hint`? Run
 `hermes plugins adopt wiki-hint` to make it a tracked git install.
 
-Hooks load on a new session / gateway restart, so restart any running gateway
-after install or update. Validate with
-`hermes plugins doctor ~/.hermes/plugins/wiki-hint --ci`.
+Hermes updates git installs by itself by default, so what is on the main branch reaches every install within
+about a day, including the playbook of the unattended upkeep. Turn that off in Hermes, or install from your
+own fork, when you want to review updates first. An update reloads the plugin in the running gateway.
+Validate with `hermes plugins doctor ~/.hermes/plugins/wiki-hint --ci`.
 
 ## Configuration
 
@@ -156,7 +164,8 @@ Everything is configured through environment variables (for example in
 In a gateway that serves several profiles, each profile gets its own values.
 
 - `WIKI_PATH`: wiki root (an existing directory; `~` and quotes are handled).
-  Default: `~/wiki`.
+  Default: `~/wiki`. When it is set but the folder is missing, no wiki is used. Set it in every profile that
+  serves other people: without it such a profile gets the wiki in the home folder too.
 - `WIKI_HINT_LANG`: language of the injected texts, `en` (default) or `nl`.
 - `WIKI_HINT_NUDGE_THRESHOLD`: research calls between save nudges
   (default `3`).
@@ -179,6 +188,8 @@ compaction summary, the cron job wrapper; they start with `[IMPORTANT`,
 reminder and the cron instruction still apply. Wrappers around real user text
 (`[System note: ...]`, `[OUT-OF-BAND USER MESSAGE ...]`, `[STILL IN PROGRESS ...]`)
 are removed and only the user's own words are matched. Bare years never count.
+Of a message over 4,000 characters only the first and last part is matched, and an
+`index.md` over 1 MB gives no suggestions. Lines are injected as plain text, without brackets.
 
 The cap of save nudges per session also holds after a restart or `/resume`: the
 nudges already in the conversation history are counted.
@@ -199,7 +210,7 @@ file — this plugin stays far below that.
 ## Requirements
 
 - Hermes Agent with the plugin system (`~/.hermes/plugins/` discovery).
-- Python stdlib only.
+- Python 3.11 or newer, stdlib only.
 
 ## License
 

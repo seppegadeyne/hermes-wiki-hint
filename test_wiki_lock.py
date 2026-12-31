@@ -95,6 +95,23 @@ class LockTest(unittest.TestCase):
                 self.put(text, age=120)
                 self.assertTrue(wiki_lock.acquire(self.vault, "b", 30)["acquired"])
 
+    def test_a_lease_beyond_the_maximum_is_corrupt(self):
+        self.put(json.dumps({"holder": "x", "pid": 1, "acquired_at": 1.0, "expires_at": 1e18}), age=120)
+        self.assertTrue(wiki_lock.acquire(self.vault, "a", 30)["acquired"])
+
+    def test_a_held_guard_does_not_block_for_ever(self):
+        with wiki_lock._guard(self.vault):
+            began = time.monotonic()
+            self.assertEqual(wiki_lock.acquire(self.vault, "a", 30, wait=1),
+                             {"acquired": False, "holder": "unknown", "expires_at": None})
+            self.assertLess(time.monotonic() - began, 3)
+        wiki_lock.probe(self.vault)
+
+    def test_a_fifo_as_lease_does_not_hang(self):
+        os.mkfifo(self.lock)
+        done = subprocess.run([sys.executable, SCRIPT, "status", "--vault", self.vault], capture_output=True, timeout=10)
+        self.assertEqual(done.returncode, 0)
+
     def test_symlinked_guard_refused(self):
         target = os.path.join(self.vault, "target")
         os.symlink(target, os.path.join(self.vault, wiki_lock.GUARD_NAME))

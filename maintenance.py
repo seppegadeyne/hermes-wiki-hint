@@ -31,15 +31,18 @@ import re
 import sys
 
 try:
-    from . import hint_settings as settings
+    from . import hint_settings as settings, vault_io
 except ImportError:  # run as a script or loaded by path
     import hint_settings as settings
+    import vault_io
 
 CONTENT_DIRS = ("entities", "concepts", "comparisons", "queries")
 REQUIRED_FRONTMATTER = ("title", "created", "updated", "type", "tags")
 SKIP_DIRS = {"_archive", "raw", "node_modules"}  # raw/ is checked separately (hashes only)
 DEFAULTS = {"WIKI_HINT_INDEX_LINE_MAX": 220, "WIKI_HINT_PAGE_MAX_LINES": 200,
             "WIKI_HINT_LOG_MAX_ENTRIES": 500, "WIKI_HINT_LOG_MAX_KB": 100}
+MAX_TEXT_BYTES = 4 * 1024 * 1024   # a larger page or memory file is skipped
+MAX_RAW_BYTES = 64 * 1024 * 1024   # a larger raw/ source is reported as unreadable
 LIST_LIMIT = 25                # items listed per check; the count is always complete
 LONG_ENTRY_CHARS = 400         # a memory entry this long is a candidate to move into the wiki
 MEMORY_FULL_PCT = 90           # at or above this share of the limit a memory file needs attention
@@ -76,8 +79,7 @@ def _int_env(name):
 
 def _read(path, encoding="utf-8"):
     try:
-        with open(path, encoding=encoding, errors="replace") as f:
-            return f.read()
+        return vault_io.read_text(path, MAX_TEXT_BYTES, encoding)
     except OSError:
         return None
 
@@ -235,6 +237,7 @@ def audit_wiki(wiki, today=None):
         "log": _audit_log(texts.get("log.md", ""), today),
         "raw": _audit_raw(wiki),
         "archives": len(archives),
+        "untrusted_folders": list(settings.excluded_folders()),  # text from pages in these is data
         "limits": {"index_line_max": line_max, "page_max_lines": page_max},
     }
 
@@ -288,9 +291,9 @@ def _audit_raw(wiki):
             path = os.path.join(root, name)
             rel = os.path.relpath(path, wiki)
             try:
-                with open(path, "rb") as f:
-                    data = f.read()
+                data = vault_io.read_regular(path, MAX_RAW_BYTES)
             except OSError:
+                unparsable.append({"file": rel, "value": "(unreadable, special or too large)"})
                 continue
             if not data.startswith(b"---\n"):
                 continue
@@ -349,10 +352,11 @@ def hermes_homes(configured=True):
 def _memory_limits(home):
     limits = {name: default for name, (_, default) in MEMORY_DEFAULT_LIMITS.items()}
     text = _read(os.path.join(home, "config.yaml")) or ""
-    block = re.search(r"^memory:[ \t]*\n((?:[ \t]+.*\n?)*)", text, re.M)
+    # blank lines and comments, also in column 0, are part of the block
+    block = re.search(r"^memory:.*\n((?:[ \t#].*\n?|\n)*)", text, re.M)
     if block:
         for name, (key, _) in MEMORY_DEFAULT_LIMITS.items():
-            m = re.search(rf"^[ \t]+{key}:\s*(\d+)", block.group(1), re.M)
+            m = re.search(rf"^[ \t]+{key}:[ \t]*[\"']?(\d+)", block.group(1), re.M)
             if m:
                 limits[name] = int(m.group(1))
     return limits
@@ -418,7 +422,7 @@ def _pending_queue(home, today):
             continue
         try:
             record = json.loads(text)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
         if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
             continue
@@ -497,7 +501,7 @@ def audit_memory(homes=None, today=None):
             files.append({
                 "file": name, "chars": chars, "limit": limit, "pct": pct, "entries": len(entries),
                 "status": status,
-                "long_entries": [{"entry": i + 1, "chars": len(e), "start": " ".join(e.split())[:80]}
+                "long_entries": [{"entry": i + 1, "chars": len(e), "start": memory_watch._preview(e) or memory_watch.HIDDEN}
                                  for i, e in enumerate(entries) if len(e) >= LONG_ENTRY_CHARS],
                 # entries a queued decision would hit are waiting, not stale: leave them out
                 "near_duplicates": [p for p in _near_duplicates(entries)
@@ -610,6 +614,8 @@ def render_text(report, entry_text=True):
 
 
 def wiki_path():
+    if not settings.bound():
+        return None
     p = os.path.expanduser(settings.env("WIKI_PATH", "~/wiki"))
     return p if os.path.isdir(p) else None
 

@@ -24,7 +24,7 @@ File protocol (enough to implement it without importing this module):
   60 s from now: then it is held by "unknown" until mtime + 60, and nobody may renew or release it.
 * ``<vault>/.wiki-lock.guard`` is an empty sibling file, opened O_RDWR|O_CREAT|O_NOFOLLOW with
   mode 0600 and never deleted. Every change to the lease (read, decide, write or delete) happens
-  while holding ``flock(guard, LOCK_EX)``; release the flock right after. Reading only (status)
+  while holding ``flock(guard, LOCK_EX)`` (take it with LOCK_NB and a deadline); release it right after. Reading only (status)
   needs no flock.
 * Write the lease to a new temp file in the vault, then rename it over ``.wiki-lock``, so a reader
   never sees half a file.
@@ -47,6 +47,11 @@ import tempfile
 import time
 
 try:
+    from . import vault_io
+except ImportError:  # run as a script or loaded by path
+    import vault_io
+
+try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX
     fcntl = None
@@ -59,7 +64,7 @@ MAX_WAIT = 600
 MAX_LEASE_BYTES = 4096
 CORRUPT_GRACE = 60
 POLL = 0.5
-EXCL_TIMEOUT = 10
+EXCL_TIMEOUT = 10     # seconds to get the guard; it is only ever held for a moment
 
 
 def _check_vault(vault):
@@ -73,12 +78,20 @@ def _check_holder(holder):
 
 
 @contextlib.contextmanager
-def _guard(vault):
+def _guard(vault, timeout=EXCL_TIMEOUT):
     path = os.path.join(vault, GUARD_NAME)
+    deadline = time.monotonic() + timeout
     if fcntl is not None:
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("the guard file is held by another process") from None
+                    time.sleep(0.02)
             yield
         finally:
             os.close(fd)  # closing drops the flock
@@ -86,7 +99,6 @@ def _guard(vault):
     # shortcut: a .excl file left by a killed process is never broken (that would race) and must be
     # deleted by hand; add owner detection if a non-POSIX install ever runs this.
     path += ".excl"
-    deadline = time.monotonic() + EXCL_TIMEOUT
     while True:
         try:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -107,11 +119,7 @@ def _read(vault):
     path = os.path.join(vault, LOCK_NAME)
     now = time.time()
     try:
-        with open(path, "rb") as f:
-            raw = f.read(MAX_LEASE_BYTES + 1)
-        if len(raw) > MAX_LEASE_BYTES:
-            raise ValueError("lease too long")
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(vault_io.read_regular(path, MAX_LEASE_BYTES).decode("utf-8"))
         lease = {key: data[key] for key in ("holder", "pid", "acquired_at", "expires_at")}
         _check_holder(lease["holder"])
         if type(lease["pid"]) is not int:
@@ -119,6 +127,8 @@ def _read(vault):
         for key in ("acquired_at", "expires_at"):
             if type(lease[key]) not in (int, float) or not math.isfinite(lease[key]):
                 raise ValueError(f"invalid {key}")
+        if lease["expires_at"] > now + MAX_TTL + CORRUPT_GRACE:
+            raise ValueError("expires_at is beyond the longest lease")
     except FileNotFoundError:
         return None
     except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
@@ -146,6 +156,18 @@ def _write(vault, lease):
         raise
 
 
+def _take(vault, holder, ttl, timeout):
+    """(taken, lease): the new lease, or the one of the current holder."""
+    with _guard(vault, timeout):
+        lease = _read(vault)
+        if lease and (lease["holder"] != holder or lease.get("corrupt")):
+            return False, lease
+        now = time.time()
+        lease = {"holder": holder, "pid": os.getpid(), "acquired_at": now, "expires_at": now + ttl}
+        _write(vault, lease)
+        return True, lease
+
+
 def acquire(vault, holder, ttl, wait=0):
     _check_vault(vault)
     _check_holder(holder)
@@ -155,16 +177,20 @@ def acquire(vault, holder, ttl, wait=0):
         raise ValueError(f"wait must be 0..{MAX_WAIT}")
     deadline = time.monotonic() + wait
     while True:
-        with _guard(vault):
-            lease = _read(vault)
-            if lease is None or (lease["holder"] == holder and not lease.get("corrupt")):
-                now = time.time()
-                _write(vault, {"holder": holder, "pid": os.getpid(), "acquired_at": now, "expires_at": now + ttl})
-                return {"acquired": True, "holder": holder, "expires_at": now + ttl}
+        try:
+            taken, lease = _take(vault, holder, ttl, max(1, deadline - time.monotonic()))
+        except TimeoutError:
+            taken, lease = False, {"holder": "unknown", "expires_at": None}
         left = deadline - time.monotonic()
-        if left <= 0:
-            return {"acquired": False, "holder": lease["holder"], "expires_at": lease["expires_at"]}
+        if taken or left <= 0:
+            return {"acquired": taken, "holder": lease["holder"], "expires_at": lease["expires_at"]}
         time.sleep(min(POLL, left))
+
+
+def probe(vault):
+    """Raise when the guard file cannot be used, so that acquiring would fail too."""
+    with _guard(vault):
+        pass
 
 
 def release(vault, holder):

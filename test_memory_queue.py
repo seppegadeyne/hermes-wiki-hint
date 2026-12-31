@@ -27,11 +27,11 @@ class Queue(unittest.TestCase):
         with open(os.path.join(self.home, "memories", "MEMORY.md"), "w", encoding="utf-8") as f:
             f.write("\n§\n".join(entries))
 
-    def stage(self, pid, *ops, target="memory", days=1):
+    def stage(self, pid, *ops, target="memory", days=1, origin="background_review"):
         folder = os.path.join(self.home, "pending", "memory")
         os.makedirs(folder, exist_ok=True)
         with open(os.path.join(folder, pid + ".json"), "w", encoding="utf-8") as f:
-            json.dump({"id": pid, "created_at": NOW - days * DAY,
+            json.dump({"id": pid, "origin": origin, "created_at": NOW - days * DAY,
                        "payload": {"action": "batch", "target": target, "operations": list(ops)}}, f)
 
     def patch(self, entry="alpha one two", new="alpha 1"):
@@ -56,8 +56,53 @@ class Queue(unittest.TestCase):
                            ("0000000b.json", '{"id": "0000000b", "payload": {"target": "memory", "operations": 3}}')):
             with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
                 f.write(text)
-        self.assertEqual({r["id"] for r in q.show(self.home, now=NOW)["proposals"]}, {"00000001", "0000000b"})
+        self.assertEqual({r["id"] for r in q.show(self.home, now=NOW)["proposals"]}, {"00000001"})
         self.assertEqual(len(os.listdir(folder)), 5)
+
+    def test_one_bad_record_does_not_block_the_others(self):
+        self.stage("00000001", self.patch())
+        self.stage("00000002", self.patch(new="half \ud800 emoji"))
+        folder = os.path.join(self.home, "pending", "memory")
+        good = {"origin": "background_review", "created_at": NOW,
+                "payload": {"action": "batch", "target": "memory", "operations": [self.patch()]}}
+        bad = {"00000003": dict(good, payload=dict(good["payload"], target=["memory"])),
+               "00000004": dict(good, created_at=float("inf")), "00000005": dict(good, created_at=True)}
+        for pid, record in bad.items():
+            with open(os.path.join(folder, pid + ".json"), "w", encoding="utf-8") as f:
+                json.dump(dict(record, id=pid), f)
+        with open(os.path.join(folder, "00000006.json"), "w", encoding="utf-8") as f:
+            f.write("[" * 200_000)
+        shown = q.show(self.home, now=NOW)
+        json.dumps(shown, ensure_ascii=False).encode("utf-8")
+        self.assertEqual({r["id"] for r in shown["proposals"]}, {"00000001", "00000002"})
+        self.assertEqual(shown["unreadable"], sorted([*bad, "00000006"]))
+        self.assertFalse(q.close(self.home, "00000006", "outdated", "note")["ok"])  # its only copy stays
+        self.assertTrue(q.close(self.home, "00000002", "outdated", "note")["ok"])
+        with open(os.path.join(q._folder(self.home), "00000002.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["outcome"], "outdated")
+
+    def test_writes_held_for_the_operator_are_left_alone(self):
+        self.stage("00000001", {"action": "add", "content": "x"}, origin="foreground")
+        self.stage("00000002", self.patch(), origin="assistant_tool")
+        self.stage("00000003", {"action": "add", "content": "x"})  # an addition by the review is only here when held
+        self.assertEqual(q.fingerprint(self.home), "")
+        shown = q.show(self.home, now=NOW)
+        self.assertEqual((shown["to_handle"], shown["held_for_operator"]), (0, 3))
+        for n in (1, 2, 3):
+            self.assertIn("only the operator", q.close(self.home, f"0000000{n}", "applied", "note")["error"])
+        self.assertEqual(len(os.listdir(os.path.join(self.home, "pending", "memory"))), 3)
+
+    def test_an_asked_proposal_waits_for_the_answer(self):
+        self.stage("00000001", self.patch())
+        asked = q.ask(self.home, "00000001", "keep it?", now=NOW)
+        self.assertEqual(asked["operations"][0]["new"], "alpha 1")
+        self.assertIn("wait for the answer", q.close(self.home, "00000001", "applied", "note")["error"])
+        self.memory("beta three four")  # its entry is gone: nothing left to approve
+        self.assertTrue(q.close(self.home, "00000001", "outdated", "note")["ok"])
+
+    def test_an_edit_hermes_would_refuse_is_not_asked(self):
+        self.stage("00000001", {"action": "remove", "old_text": "beta"})
+        self.assertIn("refuses", q.ask(self.home, "00000001", "remove it?", now=NOW)["error"])
 
     def test_close_archives_with_the_outcome(self):
         self.stage("00000001", self.patch())
